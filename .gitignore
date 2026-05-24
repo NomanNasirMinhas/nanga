@@ -1,0 +1,49 @@
+# ── IDE / OS noise ────────────────────────────────────────────
+.claude
+.vscode
+.idea
+.DS_Store
+.vs
+
+# ── Build artefacts ───────────────────────────────────────────
+*.log
+*lock*
+*.tmp
+*.bak
+*.swp
+*.swo
+*.obj
+*.pdb
+*.sys
+*.exe
+*.dll
+*.so
+*.dylib
+*.lib
+*.exp
+
+# ── Archives ──────────────────────────────────────────────────
+*.zip
+*.tar.gz
+*.7z
+
+# ── Language artefacts ────────────────────────────────────────
+*.pyc
+__pycache__/
+target/
+
+# ── Capture output ────────────────────────────────────────────
+*.jsonl
+*.bin
+
+# ── Unused / legacy files ─────────────────────────────────────
+DetoursNT.h
+DetoursNT.lib
+export_syscalls.py
+plan.md
+plan.txt
+cmd.md
+CLAUDE.md
+compile-error.txt
+hook.h
+hook-bck.h

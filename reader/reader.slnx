@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="reader.vcxproj" Id="220894d4-e736-4eba-8788-b19eda302a45" />
+</Solution>
