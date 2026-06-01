@@ -278,7 +278,28 @@ public static class NangaSsn {
         @("NtCreateProcessEx",                "ZwCreateProcessEx"),
         @("NtAddAtom",                        "ZwAddAtom"),
         @("NtQueryInformationAtom",           "ZwQueryInformationAtom"),
-        @("NtOpenThread",                     "ZwOpenThread")
+        @("NtOpenThread",                     "ZwOpenThread"),
+        # --- Process creation (Win10+/Win11 SSDT slot, ntdll fallback) ---
+        @("NtCreateUserProcess",              "ZwCreateUserProcess"),
+        # --- Token / privilege manipulation ---
+        @("NtAdjustPrivilegesToken",          "ZwAdjustPrivilegesToken"),
+        @("NtImpersonateAnonymousToken",      "ZwImpersonateAnonymousToken"),
+        @("NtFilterToken",                    "ZwFilterToken"),
+        @("NtSetInformationToken",            "ZwSetInformationToken"),
+        # --- ALPC / local-IPC plumbing ---
+        @("NtAlpcConnectPort",                "ZwAlpcConnectPort"),
+        @("NtSecureConnectPort",              "ZwSecureConnectPort"),
+        @("NtAlpcSendWaitReceivePort",        "ZwAlpcSendWaitReceivePort"),
+        @("NtCreateNamedPipeFile",            "ZwCreateNamedPipeFile"),
+        @("NtCreateWaitablePort",             "ZwCreateWaitablePort"),
+        @("NtReplyWaitReceivePort",           "ZwReplyWaitReceivePort"),
+        # --- System / debug / misc ---
+        @("NtSetSystemInformation",           "ZwSetSystemInformation"),
+        @("NtSystemDebugControl",             "ZwSystemDebugControl"),
+        @("NtRaiseHardError",                 "ZwRaiseHardError"),
+        @("NtCreateSymbolicLinkObject",       "ZwCreateSymbolicLinkObject"),
+        @("NtAssignProcessToJobObject",       "ZwAssignProcessToJobObject"),
+        @("NtCreateTransaction",              "ZwCreateTransaction")
     )
 
     $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$CoreSvc\Parameters\Ssns"

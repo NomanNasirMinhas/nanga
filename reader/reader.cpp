@@ -3128,7 +3128,43 @@ static void PrintUsage() {
     printf("                     appear. Core system processes are denylisted to\n");
     printf("                     avoid CRITICAL_PROCESS_DIED (e.g. csrss, lsass,\n");
     printf("                     services, winlogon). DLL must be next to reader.exe.\n");
-    printf("Output is written to C:\\NangaData\\<PID>_<TIMESTAMP>.jsonl\n");
+    printf("Output is written to C:\\NangaData\\<PID>-<ProcessName>\\<PID>_<TIMESTAMP>.jsonl\n");
+}
+
+// Strip path-illegal characters from an image-name so it can be embedded in
+// a Windows directory name. Replaces \/:*?"<>| and control chars with '_'.
+// Caller is responsible for handing in just the basename (no directory part).
+static std::string SanitizeForPath(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (unsigned char c : in) {
+        if (c < 0x20 || c == '\\' || c == '/' || c == ':' || c == '*' ||
+            c == '?' || c == '"'  || c == '<' || c == '>' || c == '|') {
+            out.push_back('_');
+        } else {
+            out.push_back((char)c);
+        }
+    }
+    if (out.empty()) out = "unknown";
+    return out;
+}
+
+// Derive a clean process basename from spawn cmdline. Strips quoted prefix,
+// path, and trailing args. e.g.  "\"C:\\Foo\\bar.exe\" -x"  ->  "bar.exe"
+static std::string BasenameFromCmdline(const std::string& cmd) {
+    if (cmd.empty()) return std::string();
+    std::string first;
+    size_t i = 0;
+    if (cmd[0] == '"') {
+        size_t end = cmd.find('"', 1);
+        first = (end == std::string::npos) ? cmd.substr(1) : cmd.substr(1, end - 1);
+    } else {
+        i = cmd.find(' ');
+        first = (i == std::string::npos) ? cmd : cmd.substr(0, i);
+    }
+    size_t slash = first.find_last_of("\\/");
+    if (slash != std::string::npos) first = first.substr(slash + 1);
+    return first;
 }
 
 int main(int argc, char* argv[]) {
@@ -3257,17 +3293,32 @@ int main(int argc, char* argv[]) {
         if (verboseMode) printf("[+] Spawned PID %u (suspended): %s\n", targetPid, spawnCmdLine.c_str());
     }
 
-    // Build C:\NangaData\<PID>_<YYYYMMDD_HHMMSS>.jsonl now that the PID is known.
+    // Build C:\NangaData\<PID>-<ProcessName>\<PID>_<YYYYMMDD_HHMMSS>.jsonl now
+    // that the PID is known. Putting every run in its own subfolder keeps the
+    // .jsonl + .bin intermediate + writevm_*.bin dumps from intermixing across
+    // analyses. ProcessName is resolved via QueryFullProcessImageName (works
+    // even on the CREATE_SUSPENDED child) with a cmdline fallback for the
+    // race where the suspended process has no module loaded yet.
     char filename[MAX_PATH];
     char rawFilename[MAX_PATH];
     {
-        const char* dir = "C:\\NangaData";
-        CreateDirectoryA(dir, NULL); // no-op if it already exists
-        g_DumpDir = dir;  // memory dumps land in the same directory
+        const char* root = "C:\\NangaData";
+        CreateDirectoryA(root, NULL); // top-level no-op if it already exists
+
+        std::string procName = FetchImageFromOs(targetPid);
+        if (procName.empty() && spawnMode) procName = BasenameFromCmdline(spawnCmdLine);
+        if (procName.empty()) procName = "unknown";
+        procName = SanitizeForPath(procName);
+
+        char runDir[MAX_PATH];
+        snprintf(runDir, sizeof(runDir), "%s\\%u-%s", root, targetPid, procName.c_str());
+        CreateDirectoryA(runDir, NULL); // per-run no-op if duplicate PID-name reuses
+        g_DumpDir = runDir;  // memory dumps land in the same per-run directory
+
         SYSTEMTIME st; GetLocalTime(&st);
         snprintf(filename, sizeof(filename),
                  "%s\\%u_%04d%02d%02d_%02d%02d%02d.jsonl",
-                 dir, targetPid,
+                 runDir, targetPid,
                  st.wYear, st.wMonth, st.wDay,
                  st.wHour, st.wMinute, st.wSecond);
     }
