@@ -48,7 +48,20 @@ static std::string DumpWrittenMemory(DWORD targetPid, ULONG64 baseAddr,
 // Lightweight PID→image table for the injection loop. Populated during batch
 // drain from the kernel's 15-char ImageName (no OS lookup). The full ProcInfo
 // table (g_procs) is rebuilt at stop-time replay inside ProcessEntry.
+//
+// Cross-thread: written by the dedicated drain thread, read by the main
+// thread's injection loop — protected by g_ProcImagesLock.
 static std::unordered_map<DWORD, std::string> g_procImages;
+static CRITICAL_SECTION g_ProcImagesLock;
+static volatile BOOL g_ProcImagesLockInit = FALSE;
+
+// Dedicated drain thread. Single responsibility: read WriteIndex, fwrite raw
+// entries to the .bin intermediate, harvest PIDs into g_procImages and dispatch
+// NtWriteVM dumps. Decoupled from the main loop's injection-scheduling work so
+// that CreateProcess / WaitForSingleObject stalls there can't let the kernel
+// lap the ring buffer.
+static HANDLE g_hDrainThread = NULL;
+static volatile BOOL g_DrainExit = FALSE;
 
 // Async NtWriteVM dump worker — offloads live ReadProcessMemory + file write
 // so the drain loop never blocks on target-process I/O.
@@ -828,6 +841,15 @@ ULONG g_Map_NtClose = 0, g_Map_NtDelayExecution = 0, g_Map_NtCreateThreadEx = 0;
 ULONG g_Map_NtCreateSection = 0, g_Map_NtOpenSection = 0, g_Map_NtCreateProcessEx = 0;
 ULONG g_Map_NtCreateUserProcess = 0;
 ULONG g_Map_NtAddAtom = 0, g_Map_NtQueryInfoAtom = 0, g_Map_NtOpenThread = 0;
+// Token / privilege
+ULONG g_Map_NtAdjustPrivToken = 0, g_Map_NtImpersonateAnonToken = 0;
+ULONG g_Map_NtFilterToken = 0, g_Map_NtSetInfoToken = 0;
+// ALPC / LPC / pipe
+ULONG g_Map_NtAlpcConnect = 0, g_Map_NtSecureConnect = 0, g_Map_NtAlpcSendRecv = 0;
+ULONG g_Map_NtCreateNamedPipe = 0, g_Map_NtCreateWaitPort = 0, g_Map_NtReplyWaitRecvPort = 0;
+// System / debug / hard error / symlink / job / txn
+ULONG g_Map_NtSetSysInfo = 0, g_Map_NtSysDebugCtl = 0, g_Map_NtRaiseHardErr = 0;
+ULONG g_Map_NtCreateSymLink = 0, g_Map_NtAssignJob = 0, g_Map_NtCreateTxn = 0;
 
 BOOL WINAPI CtrlHandler(DWORD fdwCtrlType) {
     if (fdwCtrlType == CTRL_C_EVENT || fdwCtrlType == CTRL_CLOSE_EVENT) {
@@ -1482,6 +1504,25 @@ void InitializeSSNMap() {
     g_Map_NtCreateProcessEx = GetUserModeSSN("NtCreateProcessEx");
     g_Map_NtCreateUserProcess = GetUserModeSSN("NtCreateUserProcess");
     g_Map_NtAddAtom = GetUserModeSSN("NtAddAtom"); g_Map_NtQueryInfoAtom = GetUserModeSSN("NtQueryInformationAtom"); g_Map_NtOpenThread = GetUserModeSSN("NtOpenThread");
+    // Token / privilege
+    g_Map_NtAdjustPrivToken = GetUserModeSSN("NtAdjustPrivilegesToken");
+    g_Map_NtImpersonateAnonToken = GetUserModeSSN("NtImpersonateAnonymousToken");
+    g_Map_NtFilterToken = GetUserModeSSN("NtFilterToken");
+    g_Map_NtSetInfoToken = GetUserModeSSN("NtSetInformationToken");
+    // ALPC / LPC / pipe
+    g_Map_NtAlpcConnect = GetUserModeSSN("NtAlpcConnectPort");
+    g_Map_NtSecureConnect = GetUserModeSSN("NtSecureConnectPort");
+    g_Map_NtAlpcSendRecv = GetUserModeSSN("NtAlpcSendWaitReceivePort");
+    g_Map_NtCreateNamedPipe = GetUserModeSSN("NtCreateNamedPipeFile");
+    g_Map_NtCreateWaitPort = GetUserModeSSN("NtCreateWaitablePort");
+    g_Map_NtReplyWaitRecvPort = GetUserModeSSN("NtReplyWaitReceivePort");
+    // System / debug / hard error / symlink / job / txn
+    g_Map_NtSetSysInfo = GetUserModeSSN("NtSetSystemInformation");
+    g_Map_NtSysDebugCtl = GetUserModeSSN("NtSystemDebugControl");
+    g_Map_NtRaiseHardErr = GetUserModeSSN("NtRaiseHardError");
+    g_Map_NtCreateSymLink = GetUserModeSSN("NtCreateSymbolicLinkObject");
+    g_Map_NtAssignJob = GetUserModeSSN("NtAssignProcessToJobObject");
+    g_Map_NtCreateTxn = GetUserModeSSN("NtCreateTransaction");
 }
 
 const char* GetApiName(ULONG ssn) {
@@ -1507,15 +1548,44 @@ const char* GetApiName(ULONG ssn) {
     if (ssn == g_Map_NtAddAtom) return "NtAddAtom";
     if (ssn == g_Map_NtQueryInfoAtom) return "NtQueryInformationAtom";
     if (ssn == g_Map_NtOpenThread) return "NtOpenThread";
+    // Token / privilege
+    if (ssn == g_Map_NtAdjustPrivToken) return "NtAdjustPrivilegesToken";
+    if (ssn == g_Map_NtImpersonateAnonToken) return "NtImpersonateAnonymousToken";
+    if (ssn == g_Map_NtFilterToken) return "NtFilterToken";
+    if (ssn == g_Map_NtSetInfoToken) return "NtSetInformationToken";
+    // ALPC / LPC / pipe
+    if (ssn == g_Map_NtAlpcConnect) return "NtAlpcConnectPort";
+    if (ssn == g_Map_NtSecureConnect) return "NtSecureConnectPort";
+    if (ssn == g_Map_NtAlpcSendRecv) return "NtAlpcSendWaitReceivePort";
+    if (ssn == g_Map_NtCreateNamedPipe) return "NtCreateNamedPipeFile";
+    if (ssn == g_Map_NtCreateWaitPort) return "NtCreateWaitablePort";
+    if (ssn == g_Map_NtReplyWaitRecvPort) return "NtReplyWaitReceivePort";
+    // System / debug / hard error / symlink / job / txn
+    if (ssn == g_Map_NtSetSysInfo) return "NtSetSystemInformation";
+    if (ssn == g_Map_NtSysDebugCtl) return "NtSystemDebugControl";
+    if (ssn == g_Map_NtRaiseHardErr) return "NtRaiseHardError";
+    if (ssn == g_Map_NtCreateSymLink) return "NtCreateSymbolicLinkObject";
+    if (ssn == g_Map_NtAssignJob) return "NtAssignProcessToJobObject";
+    if (ssn == g_Map_NtCreateTxn) return "NtCreateTransaction";
     return "Unknown_Syscall";
 }
 
+// Kernel filter (driver.c RegistryCallback) only emits these four pre-ops —
+// the actual security-relevant value reads/writes/deletes and key deletes.
+// All other REG_NOTIFY_CLASS values were noise (Create/Open/Enumerate/Query
+// Key/HandleClose/SetInfo/Load/Save/Restore/Rename + all Post-*) and have
+// been suppressed kernel-side. Numeric values follow ntddk.h REG_NOTIFY_CLASS:
+//   RegNtDeleteKey / RegNtPreDeleteKey         = 0
+//   RegNtSetValueKey / RegNtPreSetValueKey     = 1
+//   RegNtDeleteValueKey / RegNtPreDeleteValueKey = 2
+//   RegNtQueryValueKey / RegNtPreQueryValueKey = 8
 const char* GetRegistryOperationName(ULONG NotifyClass) {
     switch (NotifyClass) {
-    case 15: return "RegNtPreCreateKeyEx"; case 17: return "RegNtPreOpenKeyEx";
-    case 20: return "RegNtPreSetValueKey"; case 43: return "RegNtPostCreateKeyEx";
-    case 45: return "RegNtPostOpenKeyEx"; case 48: return "RegNtPostSetValueKey";
-    default: return "RegNtQuery/Enumerate/Internal";
+    case 1: return "RegNtPreSetValueKey";       // value WRITE
+    case 8: return "RegNtPreQueryValueKey";     // value READ
+    case 2: return "RegNtPreDeleteValueKey";    // value DELETE
+    case 0: return "RegNtPreDeleteKey";         // key DELETE
+    default: return "RegNtUnknown";
     }
 }
 
@@ -1775,15 +1845,28 @@ static const std::pair<ULONG64, const char*> kMemFreeType[] = {
     {0,0}
 };
 
+// Trimmed to match the kernel-side filter in driver.c RegistryCallback —
+// the only NotifyClass values now allowed through the ring buffer. Numbers
+// are the actual ntddk.h REG_NOTIFY_CLASS enum values.
+//
+// EnumLookup uses zero as the sentinel terminator, which collides with
+// RegNtPreDeleteKey (=0).  Walk this table explicitly in callers instead.
 static const std::pair<ULONG64, const char*> kRegNotifyClass[] = {
-    {15, "RegNtPreCreateKeyEx"},      {17, "RegNtPreOpenKeyEx"},
-    {20, "RegNtPreSetValueKey"},      {28, "RegNtPreQueryValueKey"},
-    {30, "RegNtPreEnumerateKey"},     {32, "RegNtPreEnumerateValueKey"},
-    {37, "RegNtPostQueryValueKey"},   {39, "RegNtPostEnumerateKey"},
-    {41, "RegNtPostEnumerateValueKey"},{43, "RegNtPostCreateKeyEx"},
-    {45, "RegNtPostOpenKeyEx"},       {48, "RegNtPostSetValueKey"},
-    {0,0}
+    {0, "RegNtPreDeleteKey"},
+    {1, "RegNtPreSetValueKey"},
+    {2, "RegNtPreDeleteValueKey"},
+    {8, "RegNtPreQueryValueKey"},
 };
+static const size_t kRegNotifyClassCount = sizeof(kRegNotifyClass)/sizeof(kRegNotifyClass[0]);
+
+// Resolve a NotifyClass value to its name without relying on the
+// {0,0}-terminator convention used by EnumLookup (which can't represent the
+// legitimate 0 value of RegNtPreDeleteKey).
+static const char* RegNotifyClassName(ULONG64 v) {
+    for (size_t i = 0; i < kRegNotifyClassCount; i++)
+        if (kRegNotifyClass[i].first == v) return kRegNotifyClass[i].second;
+    return NULL;
+}
 
 static const char* DecodeMemInfoClass(ULONG c) {
     switch (c) {
@@ -1878,6 +1961,25 @@ static const std::unordered_map<std::string, std::vector<const char*>> g_ParamNa
     {"ProcessCreate",             {"NewPid", "ParentPid"}},
     {"ProcessExit",               {"Pid"}},
     {"ThreadCreate",              {"ProcessId", "ThreadId"}},
+    // Token / privilege
+    {"NtAdjustPrivilegesToken",   {"TokenHandle", "DisableAllPrivileges", "NewState", "BufferLength"}},
+    {"NtImpersonateAnonymousToken",{"ThreadHandle"}},
+    {"NtFilterToken",             {"ExistingTokenHandle", "Flags", "SidsToDisable", "PrivilegesToDelete", "RestrictedSids", "NewTokenHandle"}},
+    {"NtSetInformationToken",     {"TokenHandle", "TokenInformationClass", "TokenInformation", "TokenInformationLength"}},
+    // ALPC / LPC / pipe
+    {"NtAlpcConnectPort",         {"PortHandle", "Flags"}},
+    {"NtSecureConnectPort",       {"PortHandle"}},
+    {"NtAlpcSendWaitReceivePort", {"PortHandle", "Flags"}},
+    {"NtCreateNamedPipeFile",     {"FileHandle", "DesiredAccess", "ShareAccess", "CreateDisposition", "CreateOptions", "NamedPipeType", "MaximumInstances"}},
+    {"NtCreateWaitablePort",      {"PortHandle", "MaxConnectionInfoLength", "MaxMessageLength", "MaxPoolUsage"}},
+    {"NtReplyWaitReceivePort",    {"PortHandle"}},
+    // System / debug / hard error / symlink / job / txn
+    {"NtSetSystemInformation",    {"SystemInformationClass", "SystemInformation", "SystemInformationLength"}},
+    {"NtSystemDebugControl",      {"Command", "InputBufferLength", "OutputBufferLength"}},
+    {"NtRaiseHardError",          {"ErrorStatus", "NumberOfParameters", "UnicodeStringParameterMask", "ValidResponseOptions", "Response"}},
+    {"NtCreateSymbolicLinkObject",{"LinkHandle", "DesiredAccess"}},
+    {"NtAssignProcessToJobObject",{"JobHandle", "ProcessHandle"}},
+    {"NtCreateTransaction",       {"TransactionHandle", "DesiredAccess", "TmHandle", "CreateOptions", "IsolationLevel", "IsolationFlags"}},
 };
 
 // Pick a decoder for a given (event, field) and return the decoded string.
@@ -1895,7 +1997,12 @@ static std::string DecodeField(const std::string& event, const std::string& fiel
     if (field == "AllocationType" || field == "AllocationType2") return FlagsToString(val, kAllocType);
     if (field == "AllocationAttributes") return FlagsToString(val, kSectionAttrib);
     if (field == "FreeType")           return FlagsToString(val, kMemFreeType);
-    if (field == "NotifyClass")        return EnumLookup(val, kRegNotifyClass);
+    if (field == "NotifyClass") {
+        const char* n = RegNotifyClassName(val);
+        if (n) return n;
+        char b[32]; snprintf(b, sizeof(b), "0x%llX", (unsigned long long)val);
+        return std::string(b);
+    }
     if (field == "CreateOptions")      return FlagsToString(val, kCreateOptions);
     if (field == "CreateDisposition")  return EnumLookup(val, kCreateDisposition);
     if (field == "ShareAccess")        return FlagsToString(val, kFileShare);
@@ -2053,11 +2160,38 @@ static std::string BuildParamsJson(const SYSCALL_LOG_ENTRY& e, const char* event
     // REGISTRY callbacks are always {NotifyClass, Object} regardless of
     // the resolved RegNt* event name.
     if (strcmp(category, "REGISTRY") == 0) {
-        if (vals[0]) append("NotifyClass", EnumLookup(vals[0], kRegNotifyClass));
+        // vals[0] is NotifyClass — 0 (RegNtPreDeleteKey) is legitimate, so
+        // resolve via RegNotifyClassName instead of an `if (vals[0])` gate.
+        {
+            const char* n = RegNotifyClassName(vals[0]);
+            if (n) append("NotifyClass", n);
+            else {
+                char b[32]; snprintf(b, sizeof(b), "0x%llX", (unsigned long long)vals[0]);
+                append("NotifyClass", b);
+            }
+        }
         if (vals[1]) {
             char b[24]; snprintf(b, sizeof(b), "0x%llX", (unsigned long long)vals[1]);
             append("Object", b);
         }
+        // RegNtPreSetValueKey (=1): Param3=Type, Param4=DataSize.
+        // RegNtPreQueryValueKey (=8): Param3=KeyValueInformationClass.
+        // Kernel writes full "\REGISTRY\...\Key\ValueName" into DataPayload
+        // via CmCallbackGetKeyObjectIDEx — surface it as a named field.
+        if (vals[0] == 1 /*SetValueKey*/) {
+            if (vals[2]) {
+                char b[24]; snprintf(b, sizeof(b), "%llu", (unsigned long long)vals[2]);
+                append("Type", b);
+            }
+            if (vals[3]) {
+                char b[24]; snprintf(b, sizeof(b), "%llu", (unsigned long long)vals[3]);
+                append("DataSize", b);
+            }
+        } else if (vals[0] == 8 /*QueryValueKey*/ && vals[2]) {
+            char b[24]; snprintf(b, sizeof(b), "%llu", (unsigned long long)vals[2]);
+            append("KeyValueInformationClass", b);
+        }
+        if (payload && payload[0]) append("KeyPath", payload);
         out += '}';
         return out;
     }
@@ -2890,6 +3024,91 @@ static void PrintProcessTree() {
     printf("[==================================================================]\n");
 }
 
+// Dedicated drain thread body. The reader's main loop used to do both drain
+// and injection scheduling, so a stall inside InjectIntoPid /
+// WaitForSingleObject would let the kernel lap the 65536-slot ring (sustained
+// production peaks observed at >1 M events/sec). Splitting drain into its own
+// thread means even a multi-second injection stall can't cost us events: the
+// drain thread does nothing but memcpy + fwrite + cheap per-entry harvest,
+// running at memory-bandwidth speed.
+static DWORD WINAPI DrainThread(LPVOID lpParam) {
+    PSYSCALL_LOG_BUFFER buf = (PSYSCALL_LOG_BUFFER)lpParam;
+    LONG lastIndex = buf->WriteIndex;
+    while (!g_DrainExit) {
+        LONG current = buf->WriteIndex;
+        if (current != lastIndex) {
+            // Overflow guard: kernel produced more than RING_BUFFER_SIZE entries
+            // since our last drain — it wrapped past our read cursor and would
+            // revisit physical slots mid-rewrite. Drop the overflow window and
+            // only scan the freshest ring's worth of entries.
+            LONG newCount = current - lastIndex;
+            if (newCount > RING_BUFFER_SIZE) {
+                LONG lost = newCount - RING_BUFFER_SIZE;
+                InterlockedExchangeAdd(&buf->DroppedEvents, lost);
+                lastIndex = current - RING_BUFFER_SIZE;
+                newCount = RING_BUFFER_SIZE;
+            }
+            // Batch drain: compute the contiguous physical spans and fwrite them
+            // in one or two calls instead of per-entry. Entries with SSN==0
+            // (kernel mid-write) are included here and filtered at replay time.
+            LONG startPhys = lastIndex & (RING_BUFFER_SIZE - 1);
+            LONG endPhys   = current & (RING_BUFFER_SIZE - 1);
+            unsigned __int64 binBase = _ftelli64(g_RawBinFile);
+            if (endPhys > startPhys) {
+                fwrite(&buf->Entries[startPhys], sizeof(SYSCALL_LOG_ENTRY),
+                       endPhys - startPhys, g_RawBinFile);
+            } else if (endPhys < startPhys || (endPhys == 0 && newCount > 0)) {
+                SIZE_T firstCount = RING_BUFFER_SIZE - startPhys;
+                fwrite(&buf->Entries[startPhys], sizeof(SYSCALL_LOG_ENTRY),
+                       firstCount, g_RawBinFile);
+                if (endPhys > 0)
+                    fwrite(&buf->Entries[0], sizeof(SYSCALL_LOG_ENTRY),
+                           endPhys, g_RawBinFile);
+            }
+            // Lightweight harvest: image names for new PIDs (injection loop
+            // needs them) and async NtWriteVM memory-dump dispatch.
+            for (LONG i = lastIndex; i < current; i++) {
+                LONG idx = i & (RING_BUFFER_SIZE - 1);
+                PSYSCALL_LOG_ENTRY e = &buf->Entries[idx];
+                if (e->SSN == 0) continue;
+                if (e->ProcessId && e->ImageName[0]) {
+                    EnterCriticalSection(&g_ProcImagesLock);
+                    if (g_procImages.find(e->ProcessId) == g_procImages.end())
+                        g_procImages[e->ProcessId] = ImageBytesToString(e->ImageName);
+                    LeaveCriticalSection(&g_ProcImagesLock);
+                }
+                if (e->TargetProcessId && e->TargetImageName[0]) {
+                    EnterCriticalSection(&g_ProcImagesLock);
+                    if (g_procImages.find(e->TargetProcessId) == g_procImages.end())
+                        g_procImages[e->TargetProcessId] = ImageBytesToString(e->TargetImageName);
+                    LeaveCriticalSection(&g_ProcImagesLock);
+                }
+                ULONG rawSSN = e->SSN & ~SSN_FLAG_DIRECT_SYSCALL;
+                if (g_Map_NtWriteVM && rawSSN == g_Map_NtWriteVM &&
+                    e->TargetProcessId && e->TargetProcessId != e->ProcessId) {
+                    ULONG64 sz = e->Returns.NumberOfBytesWritten
+                        ? e->Returns.NumberOfBytesWritten : e->Param4;
+                    unsigned __int64 off = binBase + (i - lastIndex) * sizeof(SYSCALL_LOG_ENTRY);
+                    SubmitDumpRequest(e->TargetProcessId, e->Param2, sz,
+                                      e->Timestamp.QuadPart, off);
+                }
+            }
+            lastIndex = current;
+        }
+        // Adaptive sleep. With the main thread no longer competing, this
+        // thread can keep up with the kernel; sleep thresholds stay
+        // pressure-based so we don't burn CPU on idle systems.
+        LONG pressure = (LONG)(buf->WriteIndex - lastIndex);
+        if (pressure > RING_BUFFER_SIZE * 3 / 4)
+            continue;
+        else if (pressure > RING_BUFFER_SIZE / 4)
+            Sleep(0);
+        else
+            Sleep(1);
+    }
+    return 0;
+}
+
 static void PrintUsage() {
     printf("Usage:\n");
     printf("  reader.exe [options] <TARGET_PID>\n");
@@ -3164,7 +3383,18 @@ int main(int argc, char* argv[]) {
         g_EtwTiEnabled = FALSE;
     }
 
-    LONG lastIndex = buf->WriteIndex;
+    // Spin up the dedicated drain thread BEFORE we resume the spawned child.
+    // From here on, all ring-buffer drain + .bin fwrite + per-entry harvest
+    // happens off the main thread; the main thread is free to stall in
+    // injection without losing kernel events.
+    InitializeCriticalSection(&g_ProcImagesLock);
+    g_ProcImagesLockInit = TRUE;
+    g_DrainExit = FALSE;
+    g_hDrainThread = CreateThread(NULL, 0, DrainThread, buf, 0, NULL);
+    if (!g_hDrainThread) {
+        printf("[!] Failed to spawn drain thread (err %lu)\n", GetLastError());
+        // Fall through — main thread will run with no drain; events will be lost.
+    }
 
     // Seed the process table with the root PID so the tree always anchors.
     UpsertProc(targetPid, nullptr, 0);
@@ -3225,17 +3455,26 @@ int main(int argc, char* argv[]) {
                 if (!pid || g_InjectedPids.count(pid)) continue;
 
                 // Need the image name before we can decide.  g_procImages is
-                // populated during batch drain from the kernel's 15-char
+                // populated by the drain thread from the kernel's 15-char
                 // ImageName — fast, no OS lookup needed here. Denylist
                 // strings are all <15 chars so truncation is harmless.
-                auto pit = g_procImages.find(pid);
-                BOOL imgReady = (pit != g_procImages.end() && !pit->second.empty());
+                std::string procImage;
+                BOOL imgReady = FALSE;
+                EnterCriticalSection(&g_ProcImagesLock);
+                {
+                    auto pit = g_procImages.find(pid);
+                    if (pit != g_procImages.end() && !pit->second.empty()) {
+                        procImage = pit->second;
+                        imgReady = TRUE;
+                    }
+                }
+                LeaveCriticalSection(&g_ProcImagesLock);
 
                 if (!imgReady) continue;  // retry next iteration
 
                 if (!IsSafeToInject(pid)) {
                     g_InjectedPids.insert(pid);
-                    printf("[i] inject skip pid=%lu (%s) — denylist\n", (unsigned long)pid, pit->second.c_str());
+                    printf("[i] inject skip pid=%lu (%s) — denylist\n", (unsigned long)pid, procImage.c_str());
                     continue;
                 }
                 if (!g_AgentSessions.count(pid)) {
@@ -3279,98 +3518,37 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 {
-                    printf("[i] inject pid=%lu (%s): %s\n", (unsigned long)pid, pit->second.c_str(), ok ? "OK" : "FAIL");
+                    printf("[i] inject pid=%lu (%s): %s\n", (unsigned long)pid, procImage.c_str(), ok ? "OK" : "FAIL");
                 }
             }
         }
 
-        LONG current = buf->WriteIndex;
-        if (current != lastIndex) {
-            // Overflow guard: kernel produced more than RING_BUFFER_SIZE entries
-            // since our last drain — it wrapped past our read cursor and would
-            // revisit physical slots mid-rewrite. Drop the overflow window and
-            // only scan the freshest ring's worth of entries.
-            LONG newCount = current - lastIndex;
-            if (newCount > RING_BUFFER_SIZE) {
-                LONG lost = newCount - RING_BUFFER_SIZE;
-                InterlockedExchangeAdd(&buf->DroppedEvents, lost);
-                lastIndex = current - RING_BUFFER_SIZE;
-                newCount = RING_BUFFER_SIZE;
-            }
-
-            // Batch drain: compute the contiguous physical spans and fwrite them
-            // in one or two calls instead of per-entry. Entries with SSN==0
-            // (kernel mid-write) are included here and filtered at replay time.
-            // This is safe because the kernel's LOG_EVENT_START zeroes the slot
-            // with RtlZeroMemory before populating, and LOG_EVENT_END does
-            // MemoryBarrier before writing SSN as the commit marker.
-            LONG startPhys = lastIndex & (RING_BUFFER_SIZE - 1);
-            LONG endPhys   = current & (RING_BUFFER_SIZE - 1);
-            unsigned __int64 binBase = _ftelli64(g_RawBinFile);
-
-            if (endPhys > startPhys) {
-                // Single contiguous span: [startPhys, endPhys)
-                fwrite(&buf->Entries[startPhys], sizeof(SYSCALL_LOG_ENTRY),
-                       endPhys - startPhys, g_RawBinFile);
-            } else if (endPhys < startPhys || (endPhys == 0 && newCount > 0)) {
-                // Wraparound: two spans — [startPhys, RING_SIZE) + [0, endPhys)
-                SIZE_T firstCount = RING_BUFFER_SIZE - startPhys;
-                fwrite(&buf->Entries[startPhys], sizeof(SYSCALL_LOG_ENTRY),
-                       firstCount, g_RawBinFile);
-                if (endPhys > 0)
-                    fwrite(&buf->Entries[0], sizeof(SYSCALL_LOG_ENTRY),
-                           endPhys, g_RawBinFile);
-            }
-
-            // Lightweight: harvest image names for new PIDs (injection loop
-            // needs them) and dispatch async NtWriteVM memory dumps. Only
-            // inspects committed entries (SSN != 0).
-            for (LONG i = lastIndex; i < current; i++) {
-                LONG idx = i & (RING_BUFFER_SIZE - 1);
-                PSYSCALL_LOG_ENTRY e = &buf->Entries[idx];
-                if (e->SSN == 0) continue;  // kernel mid-write, skip
-
-                // First-seen PID → store kernel image name (no OS lookup here)
-                if (e->ProcessId && e->ImageName[0]) {
-                    if (g_procImages.find(e->ProcessId) == g_procImages.end())
-                        g_procImages[e->ProcessId] = ImageBytesToString(e->ImageName);
-                }
-                if (e->TargetProcessId && e->TargetImageName[0]) {
-                    if (g_procImages.find(e->TargetProcessId) == g_procImages.end())
-                        g_procImages[e->TargetProcessId] = ImageBytesToString(e->TargetImageName);
-                }
-
-                // Async NtWriteVM dump dispatch (target may exit by replay)
-                ULONG rawSSN = e->SSN & ~SSN_FLAG_DIRECT_SYSCALL;
-                if (g_Map_NtWriteVM && rawSSN == g_Map_NtWriteVM &&
-                    e->TargetProcessId && e->TargetProcessId != e->ProcessId) {
-                    ULONG64 sz = e->Returns.NumberOfBytesWritten
-                        ? e->Returns.NumberOfBytesWritten : e->Param4;
-                    unsigned __int64 off = binBase + (i - lastIndex) * sizeof(SYSCALL_LOG_ENTRY);
-                    SubmitDumpRequest(e->TargetProcessId, e->Param2, sz,
-                                      e->Timestamp.QuadPart, off);
-                }
-            }
-
-            lastIndex = current;
-        }
-
-        // Adaptive sleep based on ring pressure. When the kernel is producing
-        // faster than we can handle, skip the sleep and loop immediately.
-        // At moderate load, yield the CPU. At idle, sleep briefly.
-        {
-            LONG pressure = (LONG)(buf->WriteIndex - lastIndex);
-            if (pressure > RING_BUFFER_SIZE * 3 / 4)
-                continue;           // ring >75% full: hot, don't sleep
-            else if (pressure > RING_BUFFER_SIZE / 4)
-                Sleep(0);           // moderate: yield time slice
-            else
-                Sleep(1);           // idle: short pause
-        }
+        // Drain / fwrite / per-entry harvest all happen on g_hDrainThread
+        // (DrainThread above). The main thread only does liveness probes
+        // and injection scheduling — sleep so we don't burn CPU spinning
+        // on TrackedPids snapshots.
+        Sleep(10);
     }
     // Clear capture FIRST so the kernel stops writing to the ring.
     // Any inflight hooks finish their current entry; we ignore those.
     InterlockedExchange(&buf->CaptureEnabled, 0);
+
+    // Stop the drain thread *after* CaptureEnabled is cleared. Order matters:
+    // the drain thread needs one more pass to flush whatever the kernel just
+    // committed (or was mid-committing) before we tear down the .bin file.
+    if (g_hDrainThread) {
+        // Give the drain thread up to one full ring's worth of headroom to
+        // catch the trailing edge, then signal exit and join.
+        Sleep(20);
+        g_DrainExit = TRUE;
+        WaitForSingleObject(g_hDrainThread, 5000);
+        CloseHandle(g_hDrainThread);
+        g_hDrainThread = NULL;
+    }
+    if (g_ProcImagesLockInit) {
+        DeleteCriticalSection(&g_ProcImagesLock);
+        g_ProcImagesLockInit = FALSE;
+    }
 
     // Surface ring-overflow loss. Non-zero here means the kernel produced
     // events faster than the reader could drain — affected entries were

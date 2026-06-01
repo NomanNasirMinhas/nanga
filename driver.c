@@ -665,6 +665,18 @@ DEFINE_HOOK_GLOBALS(NtCreateSection) DEFINE_HOOK_GLOBALS(NtOpenSection) DEFINE_H
 DEFINE_HOOK_GLOBALS(NtCreateUserProcess)
 DEFINE_HOOK_GLOBALS(NtAddAtom) DEFINE_HOOK_GLOBALS(NtQueryInfoAtom) DEFINE_HOOK_GLOBALS(NtOpenThread)
 
+// Token / privilege manipulation
+DEFINE_HOOK_GLOBALS(NtAdjustPrivToken) DEFINE_HOOK_GLOBALS(NtImpersonateAnonToken)
+DEFINE_HOOK_GLOBALS(NtFilterToken) DEFINE_HOOK_GLOBALS(NtSetInfoToken)
+// ALPC / legacy LPC / named pipe — C2 channel telemetry
+DEFINE_HOOK_GLOBALS(NtAlpcConnect) DEFINE_HOOK_GLOBALS(NtSecureConnect)
+DEFINE_HOOK_GLOBALS(NtAlpcSendRecv) DEFINE_HOOK_GLOBALS(NtCreateNamedPipe)
+DEFINE_HOOK_GLOBALS(NtCreateWaitPort) DEFINE_HOOK_GLOBALS(NtReplyWaitRecvPort)
+// System info / debug / hard error / symlink / job
+DEFINE_HOOK_GLOBALS(NtSetSysInfo) DEFINE_HOOK_GLOBALS(NtSysDebugCtl)
+DEFINE_HOOK_GLOBALS(NtRaiseHardErr) DEFINE_HOOK_GLOBALS(NtCreateSymLink)
+DEFINE_HOOK_GLOBALS(NtAssignJob) DEFINE_HOOK_GLOBALS(NtCreateTxn)
+
 typedef NTSTATUS (*NtAllocateVirtualMemory_t)(HANDLE, PVOID*, ULONG_PTR, PSIZE_T, ULONG, ULONG);
 typedef NTSTATUS (*NtProtectVirtualMemory_t)(HANDLE, PVOID*, PSIZE_T, ULONG, PULONG);
 typedef NTSTATUS (*NtWriteVirtualMemory_t)(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T);
@@ -704,6 +716,33 @@ typedef NTSTATUS (*NtCreateUserProcess_t)(PHANDLE, PHANDLE, ACCESS_MASK, ACCESS_
 typedef NTSTATUS (*NtAddAtom_t)(PWSTR, ULONG, PRTL_ATOM);
 typedef NTSTATUS (*NtQueryInformationAtom_t)(RTL_ATOM, ULONG, PVOID, ULONG, PULONG);
 typedef NTSTATUS (*NtOpenThread_t)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PCLIENT_ID);
+
+// Token / privilege
+typedef NTSTATUS (*NtAdjustPrivilegesToken_t)(HANDLE, BOOLEAN, PVOID /*PTOKEN_PRIVILEGES*/, ULONG, PVOID, PULONG);
+typedef NTSTATUS (*NtImpersonateAnonymousToken_t)(HANDLE /*ThreadHandle*/);
+typedef NTSTATUS (*NtFilterToken_t)(HANDLE, ULONG, PVOID, PVOID, PVOID, PHANDLE);
+typedef NTSTATUS (*NtSetInformationToken_t)(HANDLE, ULONG, PVOID, ULONG);
+// ALPC / LPC / pipe — opaque struct pointers kept as PVOID; we don't deref them
+typedef NTSTATUS (*NtAlpcConnectPort_t)(PHANDLE, PUNICODE_STRING, POBJECT_ATTRIBUTES,
+                                       PVOID, ULONG, PVOID, PVOID, PSIZE_T,
+                                       PVOID, PVOID, PLARGE_INTEGER);
+typedef NTSTATUS (*NtSecureConnectPort_t)(PHANDLE, PUNICODE_STRING, PVOID, PVOID,
+                                          PVOID, PVOID, PULONG, PVOID, PULONG);
+typedef NTSTATUS (*NtAlpcSendWaitReceivePort_t)(HANDLE, ULONG, PVOID, PVOID, PVOID,
+                                                PSIZE_T, PVOID, PLARGE_INTEGER);
+typedef NTSTATUS (*NtCreateNamedPipeFile_t)(PHANDLE, ULONG, POBJECT_ATTRIBUTES,
+                                            PIO_STATUS_BLOCK, ULONG, ULONG, ULONG, ULONG,
+                                            ULONG, ULONG, ULONG, ULONG, ULONG, PLARGE_INTEGER);
+typedef NTSTATUS (*NtCreateWaitablePort_t)(PHANDLE, POBJECT_ATTRIBUTES, ULONG, ULONG, ULONG);
+typedef NTSTATUS (*NtReplyWaitReceivePort_t)(HANDLE, PVOID*, PVOID, PVOID);
+// System / debug / error / symlink / job / transaction
+typedef NTSTATUS (*NtSetSystemInformation_t)(ULONG, PVOID, ULONG);
+typedef NTSTATUS (*NtSystemDebugControl_t)(ULONG, PVOID, ULONG, PVOID, ULONG, PULONG);
+typedef NTSTATUS (*NtRaiseHardError_t)(NTSTATUS, ULONG, ULONG, PULONG_PTR, ULONG, PULONG);
+typedef NTSTATUS (*NtCreateSymbolicLinkObject_t)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PUNICODE_STRING);
+typedef NTSTATUS (*NtAssignProcessToJobObject_t)(HANDLE, HANDLE);
+typedef NTSTATUS (*NtCreateTransaction_t)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PVOID /*Uow GUID*/, HANDLE,
+                                          ULONG, ULONG, ULONG, PLARGE_INTEGER, PUNICODE_STRING);
 
 // Win32k syscall function types (shadow SSDT)
 typedef LONG_PTR (*NtUserSetWindowLongPtr_t)(HWND, int, LONG_PTR);
@@ -780,9 +819,83 @@ void CopyStringSafe(PUCHAR Dest, PCUNICODE_STRING Source) {
     }
 }
 
+// Case-insensitive ASCII compare of a UNICODE_STRING against a NUL-terminated
+// ASCII literal. Returns TRUE on match.
+static BOOLEAN UnicodeEqualsAsciiCI(PCUNICODE_STRING U, const char* A) {
+    if (!U || !U->Buffer || !A) return FALSE;
+    ULONG ulen = U->Length / sizeof(WCHAR);
+    ULONG alen = 0; while (A[alen]) alen++;
+    if (ulen != alen) return FALSE;
+    for (ULONG i = 0; i < ulen; i++) {
+        WCHAR uc = U->Buffer[i]; CHAR ac = A[i];
+        if (uc >= L'A' && uc <= L'Z') uc = (WCHAR)(uc + 32);
+        if (ac >= 'A'  && ac <= 'Z')  ac = (CHAR)(ac + 32);
+        if ((WCHAR)ac != uc) return FALSE;
+    }
+    return TRUE;
+}
+
+// Suppress high-volume TCP/IP-stack value reads/writes that svchost spams
+// continuously and which drown real security events.  Filtered kernel-side
+// (before ring-slot claim) so the noise can't overflow the buffer.
+static BOOLEAN IsNoisyRegValueName(PCUNICODE_STRING ValueName) {
+    if (!ValueName || ValueName->Length == 0) return FALSE;
+    static const char* kNoisy[] = {
+        "NameServer",            "DhcpNameServer",     "DhcpDomain",
+        "DhcpDefaultGateway",    "DhcpIPAddress",      "DhcpSubnetMask",
+        "DhcpServer",            "RegistrationEnabled","EnableDHCP",
+        "T1",                    "T2",                 "Lease",
+        "LeaseObtainedTime",     "LeaseTerminatesTime","DhcpConnForceBroadcastFlag",
+        "AddressType",           "IPAutoconfigurationAddress",
+        "IPAutoconfigurationMask","IPAutoconfigurationSeed",
+        "NTEContextList",        "DhcpInterfaceOptions",
+        "DhcpGatewayHardware",   "DhcpGatewayHardwareCount",
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(kNoisy); i++)
+        if (UnicodeEqualsAsciiCI(ValueName, kNoisy[i])) return TRUE;
+    return FALSE;
+}
+
+// Resolve a registry KCB Object into "\REGISTRY\MACHINE\..." form and
+// append "\<ValueName>" if supplied. Writes into the 256-byte DataPayload.
+// Silently falls back to ValueName-only on path-resolution failure.
+static VOID FormatKeyValuePath(PUCHAR Dest, PVOID KeyObject, PCUNICODE_STRING ValueName) {
+    PCUNICODE_STRING keyName = NULL;
+    NTSTATUS s = STATUS_UNSUCCESSFUL;
+    if (KeyObject) {
+        s = CmCallbackGetKeyObjectIDEx(&g_RegCookie, KeyObject, NULL, &keyName, 0);
+    }
+    ULONG written = 0;
+    if (NT_SUCCESS(s) && keyName && keyName->Buffer) {
+        ULONG klen = keyName->Length / sizeof(WCHAR);
+        if (klen > MAX_PAYLOAD - 2) klen = MAX_PAYLOAD - 2;
+        for (ULONG i = 0; i < klen; i++) Dest[written++] = (UCHAR)keyName->Buffer[i];
+        CmCallbackReleaseKeyObjectIDEx(keyName);
+    }
+    if (ValueName && ValueName->Buffer && ValueName->Length > 0) {
+        if (written > 0 && written < MAX_PAYLOAD - 1) Dest[written++] = '\\';
+        ULONG vlen = ValueName->Length / sizeof(WCHAR);
+        if (vlen > MAX_PAYLOAD - 1 - written) vlen = MAX_PAYLOAD - 1 - written;
+        for (ULONG i = 0; i < vlen; i++) Dest[written++] = (UCHAR)ValueName->Buffer[i];
+    }
+    Dest[written] = '\0';
+}
+
 // ===================================================================
 // Callbacks (Registry, Process, Thread)
 // ===================================================================
+// Registry callback. Pared down to four high-signal Pre-ops only — value
+// read / value write / value delete / key delete. All other notify classes
+// (Create, Open, Enumerate, QueryKey, KeyHandleClose, SetInformation, Load
+// /Save/Restore, Rename, all Post-*) are pure noise for our use case and
+// were the dominant source of ring-buffer overflow on idle systems.
+//
+// For each kept op the kernel resolves the full key path via
+// CmCallbackGetKeyObjectIDEx() and formats DataPayload as
+// "\REGISTRY\MACHINE\...\KeyName\ValueName" (or just "\REGISTRY\..." for
+// RegNtPreDeleteKey). A ValueName blacklist suppresses the TCP/IP stack
+// churn (NameServer, DhcpDomain, RegistrationEnabled, ...) before we even
+// claim a ring slot.
 NTSTATUS RegistryCallback(PVOID Context, PVOID RegClass, PVOID Arg2) {
     UNREFERENCED_PARAMETER(Context);
     if (!g_RingBuffer || !((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) return STATUS_SUCCESS;
@@ -790,27 +903,15 @@ NTSTATUS RegistryCallback(PVOID Context, PVOID RegClass, PVOID Arg2) {
     if (!Arg2) return STATUS_SUCCESS;
 
     switch (NotifyClass) {
-        // ----- Pre: open / create -----
-        case RegNtPreCreateKey: case RegNtPreCreateKeyEx:
-        case RegNtPreOpenKey:   case RegNtPreOpenKeyEx: {
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_CREATE_KEY_INFORMATION info = (PREG_CREATE_KEY_INFORMATION)Arg2;
-            logBuf->Entries[index].Param2 = (ULONG64)info->RootObject;
-            CopyStringSafe(logBuf->Entries[index].DataPayload, info->CompleteName);
-            LOG_CB_END(0x999)
-            break;
-        }
-        // ----- Pre: value writes -----
         case RegNtPreSetValueKey: {
+            PREG_SET_VALUE_KEY_INFORMATION info = (PREG_SET_VALUE_KEY_INFORMATION)Arg2;
+            if (IsNoisyRegValueName(info->ValueName)) return STATUS_SUCCESS;
             LOG_CB_START_STATUS
             logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_SET_VALUE_KEY_INFORMATION info = (PREG_SET_VALUE_KEY_INFORMATION)Arg2;
             logBuf->Entries[index].Param2 = (ULONG64)info->Object;
             logBuf->Entries[index].Param3 = (ULONG64)info->Type;
             logBuf->Entries[index].Param4 = (ULONG64)info->DataSize;
-            CopyStringSafe(logBuf->Entries[index].DataPayload, info->ValueName);
-            // Capture preview of registry value data being written.
+            FormatKeyValuePath(logBuf->Entries[index].DataPayload, info->Object, info->ValueName);
             {
                 ULONG dataLen = info->DataSize;
                 if (dataLen > MAX_WRITTEN_DATA) dataLen = MAX_WRITTEN_DATA;
@@ -825,137 +926,33 @@ NTSTATUS RegistryCallback(PVOID Context, PVOID RegClass, PVOID Arg2) {
             LOG_CB_END(0x999)
             break;
         }
-        // ----- Pre: deletes -----
-        case RegNtPreDeleteKey: {
+        case RegNtPreQueryValueKey: {
+            PREG_QUERY_VALUE_KEY_INFORMATION info = (PREG_QUERY_VALUE_KEY_INFORMATION)Arg2;
+            if (IsNoisyRegValueName(info->ValueName)) return STATUS_SUCCESS;
             LOG_CB_START_STATUS
             logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_DELETE_KEY_INFORMATION info = (PREG_DELETE_KEY_INFORMATION)Arg2;
             logBuf->Entries[index].Param2 = (ULONG64)info->Object;
+            logBuf->Entries[index].Param3 = (ULONG64)info->KeyValueInformationClass;
+            FormatKeyValuePath(logBuf->Entries[index].DataPayload, info->Object, info->ValueName);
             LOG_CB_END(0x999)
             break;
         }
         case RegNtPreDeleteValueKey: {
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
             PREG_DELETE_VALUE_KEY_INFORMATION info = (PREG_DELETE_VALUE_KEY_INFORMATION)Arg2;
+            if (IsNoisyRegValueName(info->ValueName)) return STATUS_SUCCESS;
+            LOG_CB_START_STATUS
+            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
             logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            CopyStringSafe(logBuf->Entries[index].DataPayload, info->ValueName);
+            FormatKeyValuePath(logBuf->Entries[index].DataPayload, info->Object, info->ValueName);
             LOG_CB_END(0x999)
             break;
         }
-        // ----- Pre: rename -----
-        case RegNtPreRenameKey: {
+        case RegNtPreDeleteKey: {
+            PREG_DELETE_KEY_INFORMATION info = (PREG_DELETE_KEY_INFORMATION)Arg2;
             LOG_CB_START_STATUS
             logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_RENAME_KEY_INFORMATION info = (PREG_RENAME_KEY_INFORMATION)Arg2;
             logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            CopyStringSafe(logBuf->Entries[index].DataPayload, info->NewName);
-            LOG_CB_END(0x999)
-            break;
-        }
-        // ----- Pre: queries -----
-        case RegNtPreQueryKey: {
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_QUERY_KEY_INFORMATION info = (PREG_QUERY_KEY_INFORMATION)Arg2;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            logBuf->Entries[index].Param3 = (ULONG64)info->KeyInformationClass;
-            LOG_CB_END(0x999)
-            break;
-        }
-        case RegNtPreQueryValueKey: {
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_QUERY_VALUE_KEY_INFORMATION info = (PREG_QUERY_VALUE_KEY_INFORMATION)Arg2;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            logBuf->Entries[index].Param3 = (ULONG64)info->KeyValueInformationClass;
-            CopyStringSafe(logBuf->Entries[index].DataPayload, info->ValueName);
-            LOG_CB_END(0x999)
-            break;
-        }
-        // ----- Pre: enumeration -----
-        case RegNtPreEnumerateKey: {
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_ENUMERATE_KEY_INFORMATION info = (PREG_ENUMERATE_KEY_INFORMATION)Arg2;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            logBuf->Entries[index].Param3 = (ULONG64)info->Index;
-            logBuf->Entries[index].Param4 = (ULONG64)info->KeyInformationClass;
-            LOG_CB_END(0x999)
-            break;
-        }
-        case RegNtPreEnumerateValueKey: {
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_ENUMERATE_VALUE_KEY_INFORMATION info = (PREG_ENUMERATE_VALUE_KEY_INFORMATION)Arg2;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            logBuf->Entries[index].Param3 = (ULONG64)info->Index;
-            logBuf->Entries[index].Param4 = (ULONG64)info->KeyValueInformationClass;
-            LOG_CB_END(0x999)
-            break;
-        }
-        // ----- Pre: hive load / save / restore -----
-        case RegNtPreLoadKey: {
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_LOAD_KEY_INFORMATION info = (PREG_LOAD_KEY_INFORMATION)Arg2;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            CopyStringSafe(logBuf->Entries[index].DataPayload, info->KeyName);
-            LOG_CB_END(0x999)
-            break;
-        }
-        case RegNtPreSaveKey: {
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_SAVE_KEY_INFORMATION info = (PREG_SAVE_KEY_INFORMATION)Arg2;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            logBuf->Entries[index].Param3 = (ULONG64)info->FileHandle;
-            LOG_CB_END(0x999)
-            break;
-        }
-        case RegNtPreRestoreKey: {
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_RESTORE_KEY_INFORMATION info = (PREG_RESTORE_KEY_INFORMATION)Arg2;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            logBuf->Entries[index].Param3 = (ULONG64)info->FileHandle;
-            logBuf->Entries[index].Param4 = (ULONG64)info->Flags;
-            LOG_CB_END(0x999)
-            break;
-        }
-        // ----- Pre: handle close / set info -----
-        case RegNtPreKeyHandleClose: {
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_KEY_HANDLE_CLOSE_INFORMATION info = (PREG_KEY_HANDLE_CLOSE_INFORMATION)Arg2;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            LOG_CB_END(0x999)
-            break;
-        }
-        case RegNtPreSetInformationKey: {
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_SET_INFORMATION_KEY_INFORMATION info = (PREG_SET_INFORMATION_KEY_INFORMATION)Arg2;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            logBuf->Entries[index].Param3 = (ULONG64)info->KeySetInformationClass;
-            LOG_CB_END(0x999)
-            break;
-        }
-        // ----- All Post-* operations: surface ResultStatus + Object -----
-        case RegNtPostCreateKey:        case RegNtPostCreateKeyEx:
-        case RegNtPostOpenKey:          case RegNtPostOpenKeyEx:
-        case RegNtPostDeleteKey:        case RegNtPostDeleteValueKey:
-        case RegNtPostSetValueKey:      case RegNtPostQueryKey:
-        case RegNtPostQueryValueKey:    case RegNtPostEnumerateKey:
-        case RegNtPostEnumerateValueKey:case RegNtPostRenameKey:
-        case RegNtPostLoadKey:          case RegNtPostSaveKey:
-        case RegNtPostRestoreKey:       case RegNtPostKeyHandleClose:
-        case RegNtPostSetInformationKey: {
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            PREG_POST_OPERATION_INFORMATION info = (PREG_POST_OPERATION_INFORMATION)Arg2;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            logBuf->Entries[index].Returns.ResultStatus = (ULONG64)info->Status;
+            FormatKeyValuePath(logBuf->Entries[index].DataPayload, info->Object, NULL);
             LOG_CB_END(0x999)
             break;
         }
@@ -2221,6 +2218,332 @@ NTSTATUS HookedNtOpenThread(PHANDLE ThreadHandle, ACCESS_MASK DesiredAccess, POB
     return status;
 }
 
+// -------------------------------------------------------------------
+// Token / privilege manipulation
+// -------------------------------------------------------------------
+
+// NTSTATUS NtAdjustPrivilegesToken(HANDLE, BOOLEAN, PTOKEN_PRIVILEGES, ULONG, PTOKEN_PRIVILEGES, PULONG)
+NTSTATUS HookedNtAdjustPrivToken(HANDLE TokenHandle, BOOLEAN DisableAllPrivileges,
+                                 PVOID NewState, ULONG BufferLength,
+                                 PVOID PreviousState, PULONG ReturnLength) {
+    NTSTATUS status = ((NtAdjustPrivilegesToken_t)g_OrigAddr_NtAdjustPrivToken)(
+        TokenHandle, DisableAllPrivileges, NewState, BufferLength, PreviousState, ReturnLength);
+    LOG_EVENT_START
+    logBuf->Entries[index].Param1 = (ULONG64)TokenHandle;
+    logBuf->Entries[index].Param2 = (ULONG64)DisableAllPrivileges;
+    logBuf->Entries[index].Param3 = (ULONG64)NewState;
+    logBuf->Entries[index].Param4 = (ULONG64)BufferLength;
+    if (ReturnLength) { __try { logBuf->Entries[index].Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
+    LOG_EVENT_END(g_SSN_NtAdjustPrivToken)
+    return status;
+}
+
+// NTSTATUS NtImpersonateAnonymousToken(HANDLE ThreadHandle)
+NTSTATUS HookedNtImpersonateAnonToken(HANDLE ThreadHandle) {
+    NTSTATUS status = ((NtImpersonateAnonymousToken_t)g_OrigAddr_NtImpersonateAnonToken)(ThreadHandle);
+    LOG_EVENT_START
+    logBuf->Entries[index].Param1 = (ULONG64)ThreadHandle;
+    STAMP_THREAD_TARGET(ThreadHandle)
+    LOG_EVENT_END(g_SSN_NtImpersonateAnonToken)
+    return status;
+}
+
+// NTSTATUS NtFilterToken(HANDLE, ULONG Flags, PTOKEN_GROUPS, PTOKEN_PRIVILEGES, PTOKEN_GROUPS, PHANDLE)
+NTSTATUS HookedNtFilterToken(HANDLE ExistingTokenHandle, ULONG Flags,
+                             PVOID SidsToDisable, PVOID PrivilegesToDelete,
+                             PVOID RestrictedSids, PHANDLE NewTokenHandle) {
+    NTSTATUS status = ((NtFilterToken_t)g_OrigAddr_NtFilterToken)(
+        ExistingTokenHandle, Flags, SidsToDisable, PrivilegesToDelete, RestrictedSids, NewTokenHandle);
+    LOG_EVENT_START
+    logBuf->Entries[index].Param1 = (ULONG64)ExistingTokenHandle;
+    logBuf->Entries[index].Param2 = (ULONG64)Flags;
+    logBuf->Entries[index].Param3 = (ULONG64)SidsToDisable;
+    logBuf->Entries[index].Param4 = (ULONG64)PrivilegesToDelete;
+    logBuf->Entries[index].Param5 = (ULONG64)RestrictedSids;
+    if (NT_SUCCESS(status) && NewTokenHandle) {
+        __try {
+            HANDLE outH = *NewTokenHandle;
+            logBuf->Entries[index].Param6 = (ULONG64)outH;
+            logBuf->Entries[index].Returns.TokenHandle = (ULONG64)outH;
+        } __except(1){}
+    }
+    LOG_EVENT_END(g_SSN_NtFilterToken)
+    return status;
+}
+
+// NTSTATUS NtSetInformationToken(HANDLE, TOKEN_INFORMATION_CLASS, PVOID, ULONG)
+NTSTATUS HookedNtSetInfoToken(HANDLE TokenHandle, ULONG TokenInformationClass,
+                              PVOID TokenInformation, ULONG TokenInformationLength) {
+    NTSTATUS status = ((NtSetInformationToken_t)g_OrigAddr_NtSetInfoToken)(
+        TokenHandle, TokenInformationClass, TokenInformation, TokenInformationLength);
+    LOG_EVENT_START
+    logBuf->Entries[index].Param1 = (ULONG64)TokenHandle;
+    logBuf->Entries[index].Param2 = (ULONG64)TokenInformationClass;
+    logBuf->Entries[index].Param3 = (ULONG64)TokenInformation;
+    logBuf->Entries[index].Param4 = (ULONG64)TokenInformationLength;
+    LOG_EVENT_END(g_SSN_NtSetInfoToken)
+    return status;
+}
+
+// -------------------------------------------------------------------
+// ALPC / legacy LPC / named pipe — C2 channel telemetry
+// -------------------------------------------------------------------
+
+// NTSTATUS NtAlpcConnectPort(PHANDLE, PUNICODE_STRING PortName, ...)
+NTSTATUS HookedNtAlpcConnect(PHANDLE PortHandle, PUNICODE_STRING PortName,
+                             POBJECT_ATTRIBUTES ObjectAttributes, PVOID PortAttributes,
+                             ULONG Flags, PVOID RequiredServerSid, PVOID ConnectionMessage,
+                             PSIZE_T BufferLength, PVOID OutMessageAttributes,
+                             PVOID InMessageAttributes, PLARGE_INTEGER Timeout) {
+    NTSTATUS status = ((NtAlpcConnectPort_t)g_OrigAddr_NtAlpcConnect)(
+        PortHandle, PortName, ObjectAttributes, PortAttributes, Flags,
+        RequiredServerSid, ConnectionMessage, BufferLength, OutMessageAttributes,
+        InMessageAttributes, Timeout);
+    LOG_EVENT_START
+    logBuf->Entries[index].Param2 = (ULONG64)Flags;
+    if (NT_SUCCESS(status) && PortHandle) {
+        __try {
+            HANDLE outH = *PortHandle;
+            logBuf->Entries[index].Param1 = (ULONG64)outH;
+            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+        } __except(1){}
+    }
+    if (PortName) CopyStringSafe(logBuf->Entries[index].DataPayload, PortName);
+    LOG_EVENT_END(g_SSN_NtAlpcConnect)
+    return status;
+}
+
+// NTSTATUS NtSecureConnectPort(PHANDLE, PUNICODE_STRING PortName, ...)
+NTSTATUS HookedNtSecureConnect(PHANDLE PortHandle, PUNICODE_STRING PortName,
+                               PVOID SecurityQos, PVOID ClientView, PVOID ServerSid,
+                               PVOID ServerView, PULONG MaxMessageLength,
+                               PVOID ConnectionInformation, PULONG ConnectionInformationLength) {
+    NTSTATUS status = ((NtSecureConnectPort_t)g_OrigAddr_NtSecureConnect)(
+        PortHandle, PortName, SecurityQos, ClientView, ServerSid, ServerView,
+        MaxMessageLength, ConnectionInformation, ConnectionInformationLength);
+    LOG_EVENT_START
+    if (NT_SUCCESS(status) && PortHandle) {
+        __try {
+            HANDLE outH = *PortHandle;
+            logBuf->Entries[index].Param1 = (ULONG64)outH;
+            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+        } __except(1){}
+    }
+    if (PortName) CopyStringSafe(logBuf->Entries[index].DataPayload, PortName);
+    LOG_EVENT_END(g_SSN_NtSecureConnect)
+    return status;
+}
+
+// NTSTATUS NtAlpcSendWaitReceivePort(HANDLE, ULONG Flags, PPORT_MESSAGE, ...)
+// Very high volume — only log when caller is a tracked PID.
+NTSTATUS HookedNtAlpcSendRecv(HANDLE PortHandle, ULONG Flags, PVOID SendMessage,
+                              PVOID SendMessageAttributes, PVOID ReceiveMessage,
+                              PSIZE_T ReceiveBufferLength, PVOID ReceiveMessageAttributes,
+                              PLARGE_INTEGER Timeout) {
+    NTSTATUS status = ((NtAlpcSendWaitReceivePort_t)g_OrigAddr_NtAlpcSendRecv)(
+        PortHandle, Flags, SendMessage, SendMessageAttributes, ReceiveMessage,
+        ReceiveBufferLength, ReceiveMessageAttributes, Timeout);
+    if (!IsTrackedPid((ULONG)(ULONG_PTR)PsGetCurrentProcessId())) return status;
+    LOG_EVENT_START
+    logBuf->Entries[index].Param1 = (ULONG64)PortHandle;
+    logBuf->Entries[index].Param2 = (ULONG64)Flags;
+    LOG_EVENT_END(g_SSN_NtAlpcSendRecv)
+    return status;
+}
+
+// NTSTATUS NtCreateNamedPipeFile(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
+//                                PIO_STATUS_BLOCK, ULONG ShareAccess,
+//                                ULONG CreateDisposition, ULONG CreateOptions, ...)
+NTSTATUS HookedNtCreateNamedPipe(PHANDLE FileHandle, ULONG DesiredAccess,
+                                 POBJECT_ATTRIBUTES ObjectAttributes,
+                                 PIO_STATUS_BLOCK IoStatusBlock,
+                                 ULONG ShareAccess, ULONG CreateDisposition,
+                                 ULONG CreateOptions, ULONG NamedPipeType,
+                                 ULONG ReadMode, ULONG CompletionMode,
+                                 ULONG MaximumInstances, ULONG InboundQuota,
+                                 ULONG OutboundQuota, PLARGE_INTEGER DefaultTimeout) {
+    NTSTATUS status = ((NtCreateNamedPipeFile_t)g_OrigAddr_NtCreateNamedPipe)(
+        FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
+        ShareAccess, CreateDisposition, CreateOptions, NamedPipeType,
+        ReadMode, CompletionMode, MaximumInstances, InboundQuota, OutboundQuota, DefaultTimeout);
+    LOG_EVENT_START
+    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
+    logBuf->Entries[index].Param3 = (ULONG64)ShareAccess;
+    logBuf->Entries[index].Param4 = (ULONG64)CreateDisposition;
+    logBuf->Entries[index].Param5 = (ULONG64)CreateOptions;
+    logBuf->Entries[index].Param6 = (ULONG64)NamedPipeType;
+    logBuf->Entries[index].Param7 = (ULONG64)MaximumInstances;
+    if (NT_SUCCESS(status) && FileHandle) {
+        __try {
+            HANDLE outH = *FileHandle;
+            logBuf->Entries[index].Param1 = (ULONG64)outH;
+            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+        } __except(1){}
+    }
+    if (ObjectAttributes) CopyStringSafe(logBuf->Entries[index].DataPayload, ObjectAttributes->ObjectName);
+    LOG_EVENT_END(g_SSN_NtCreateNamedPipe)
+    return status;
+}
+
+// NTSTATUS NtCreateWaitablePort(PHANDLE, POBJECT_ATTRIBUTES, ULONG, ULONG, ULONG)
+NTSTATUS HookedNtCreateWaitPort(PHANDLE PortHandle, POBJECT_ATTRIBUTES ObjectAttributes,
+                                ULONG MaxConnectionInfoLength, ULONG MaxMessageLength,
+                                ULONG MaxPoolUsage) {
+    NTSTATUS status = ((NtCreateWaitablePort_t)g_OrigAddr_NtCreateWaitPort)(
+        PortHandle, ObjectAttributes, MaxConnectionInfoLength, MaxMessageLength, MaxPoolUsage);
+    LOG_EVENT_START
+    logBuf->Entries[index].Param2 = (ULONG64)MaxConnectionInfoLength;
+    logBuf->Entries[index].Param3 = (ULONG64)MaxMessageLength;
+    logBuf->Entries[index].Param4 = (ULONG64)MaxPoolUsage;
+    if (NT_SUCCESS(status) && PortHandle) {
+        __try {
+            HANDLE outH = *PortHandle;
+            logBuf->Entries[index].Param1 = (ULONG64)outH;
+            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+        } __except(1){}
+    }
+    if (ObjectAttributes) CopyStringSafe(logBuf->Entries[index].DataPayload, ObjectAttributes->ObjectName);
+    LOG_EVENT_END(g_SSN_NtCreateWaitPort)
+    return status;
+}
+
+// NTSTATUS NtReplyWaitReceivePort(HANDLE, PVOID*, PVOID, PVOID)
+// Server-side LPC receive — also high volume; tracked-PID gate.
+NTSTATUS HookedNtReplyWaitRecvPort(HANDLE PortHandle, PVOID *PortContext,
+                                   PVOID ReplyMessage, PVOID ReceiveMessage) {
+    NTSTATUS status = ((NtReplyWaitReceivePort_t)g_OrigAddr_NtReplyWaitRecvPort)(
+        PortHandle, PortContext, ReplyMessage, ReceiveMessage);
+    if (!IsTrackedPid((ULONG)(ULONG_PTR)PsGetCurrentProcessId())) return status;
+    LOG_EVENT_START
+    logBuf->Entries[index].Param1 = (ULONG64)PortHandle;
+    LOG_EVENT_END(g_SSN_NtReplyWaitRecvPort)
+    return status;
+}
+
+// -------------------------------------------------------------------
+// System / debug / hard error / symlink / job / transaction
+// -------------------------------------------------------------------
+
+// NTSTATUS NtSetSystemInformation(ULONG SystemInformationClass, PVOID, ULONG)
+// Class 26 = SystemLoadGdiDriverInformation (classic ring-0 entry primitive).
+NTSTATUS HookedNtSetSysInfo(ULONG SystemInformationClass, PVOID SystemInformation,
+                            ULONG SystemInformationLength) {
+    NTSTATUS status = ((NtSetSystemInformation_t)g_OrigAddr_NtSetSysInfo)(
+        SystemInformationClass, SystemInformation, SystemInformationLength);
+    LOG_EVENT_START
+    logBuf->Entries[index].Param1 = (ULONG64)SystemInformationClass;
+    logBuf->Entries[index].Param2 = (ULONG64)SystemInformation;
+    logBuf->Entries[index].Param3 = (ULONG64)SystemInformationLength;
+    logBuf->Entries[index].Returns.SystemInformationClass = (ULONG64)SystemInformationClass;
+    LOG_EVENT_END(g_SSN_NtSetSysInfo)
+    return status;
+}
+
+// NTSTATUS NtSystemDebugControl(ULONG Command, PVOID, ULONG, PVOID, ULONG, PULONG)
+NTSTATUS HookedNtSysDebugCtl(ULONG Command, PVOID InputBuffer, ULONG InputBufferLength,
+                             PVOID OutputBuffer, ULONG OutputBufferLength, PULONG ReturnLength) {
+    NTSTATUS status = ((NtSystemDebugControl_t)g_OrigAddr_NtSysDebugCtl)(
+        Command, InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength, ReturnLength);
+    LOG_EVENT_START
+    logBuf->Entries[index].Param1 = (ULONG64)Command;
+    logBuf->Entries[index].Param2 = (ULONG64)InputBufferLength;
+    logBuf->Entries[index].Param3 = (ULONG64)OutputBufferLength;
+    if (ReturnLength) { __try { logBuf->Entries[index].Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
+    LOG_EVENT_END(g_SSN_NtSysDebugCtl)
+    return status;
+}
+
+// NTSTATUS NtRaiseHardError(NTSTATUS, ULONG NumberOfParameters, ULONG, PULONG_PTR, ULONG Response, PULONG)
+NTSTATUS HookedNtRaiseHardErr(NTSTATUS ErrorStatus, ULONG NumberOfParameters,
+                              ULONG UnicodeStringParameterMask, PULONG_PTR Parameters,
+                              ULONG ValidResponseOptions, PULONG Response) {
+    NTSTATUS status = ((NtRaiseHardError_t)g_OrigAddr_NtRaiseHardErr)(
+        ErrorStatus, NumberOfParameters, UnicodeStringParameterMask, Parameters,
+        ValidResponseOptions, Response);
+    LOG_EVENT_START
+    logBuf->Entries[index].Param1 = (ULONG64)ErrorStatus;
+    logBuf->Entries[index].Param2 = (ULONG64)NumberOfParameters;
+    logBuf->Entries[index].Param3 = (ULONG64)UnicodeStringParameterMask;
+    logBuf->Entries[index].Param4 = (ULONG64)ValidResponseOptions;
+    if (Response) { __try { logBuf->Entries[index].Param5 = (ULONG64)*Response; } __except(1){} }
+    LOG_EVENT_END(g_SSN_NtRaiseHardErr)
+    return status;
+}
+
+// NTSTATUS NtCreateSymbolicLinkObject(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PUNICODE_STRING LinkTarget)
+NTSTATUS HookedNtCreateSymLink(PHANDLE LinkHandle, ACCESS_MASK DesiredAccess,
+                               POBJECT_ATTRIBUTES ObjectAttributes, PUNICODE_STRING LinkTarget) {
+    NTSTATUS status = ((NtCreateSymbolicLinkObject_t)g_OrigAddr_NtCreateSymLink)(
+        LinkHandle, DesiredAccess, ObjectAttributes, LinkTarget);
+    LOG_EVENT_START
+    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
+    if (NT_SUCCESS(status) && LinkHandle) {
+        __try {
+            HANDLE outH = *LinkHandle;
+            logBuf->Entries[index].Param1 = (ULONG64)outH;
+            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+        } __except(1){}
+    }
+    // ObjectName -> DataPayload; LinkTarget -> WrittenData
+    if (ObjectAttributes) CopyStringSafe(logBuf->Entries[index].DataPayload, ObjectAttributes->ObjectName);
+    if (LinkTarget && LinkTarget->Buffer) {
+        __try {
+            ULONG wchars = LinkTarget->Length / sizeof(WCHAR);
+            ULONG cap = MAX_WRITTEN_DATA - 1;
+            if (wchars > cap) wchars = cap;
+            for (ULONG i = 0; i < wchars; i++) {
+                WCHAR w = LinkTarget->Buffer[i];
+                logBuf->Entries[index].WrittenData[i] = (w < 0x20 || w >= 0x7F) ? '.' : (UCHAR)w;
+            }
+            logBuf->Entries[index].WrittenData[wchars] = 0;
+            logBuf->Entries[index].WrittenDataLen = (USHORT)(wchars + 1);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    LOG_EVENT_END(g_SSN_NtCreateSymLink)
+    return status;
+}
+
+// NTSTATUS NtAssignProcessToJobObject(HANDLE JobHandle, HANDLE ProcessHandle)
+NTSTATUS HookedNtAssignJob(HANDLE JobHandle, HANDLE ProcessHandle) {
+    NTSTATUS status = ((NtAssignProcessToJobObject_t)g_OrigAddr_NtAssignJob)(JobHandle, ProcessHandle);
+    LOG_EVENT_START
+    logBuf->Entries[index].Param1 = (ULONG64)JobHandle;
+    logBuf->Entries[index].Param2 = (ULONG64)ProcessHandle;
+    STAMP_PROC_TARGET(ProcessHandle)
+    LOG_EVENT_END(g_SSN_NtAssignJob)
+    return status;
+}
+
+// NTSTATUS NtCreateTransaction(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, GUID*, HANDLE, ULONG,
+//                              ULONG, ULONG, PLARGE_INTEGER, PUNICODE_STRING Description)
+// TxF process-hollowing primitive — Description string captured into payload.
+NTSTATUS HookedNtCreateTxn(PHANDLE TransactionHandle, ACCESS_MASK DesiredAccess,
+                           POBJECT_ATTRIBUTES ObjectAttributes, PVOID Uow,
+                           HANDLE TmHandle, ULONG CreateOptions, ULONG IsolationLevel,
+                           ULONG IsolationFlags, PLARGE_INTEGER Timeout,
+                           PUNICODE_STRING Description) {
+    NTSTATUS status = ((NtCreateTransaction_t)g_OrigAddr_NtCreateTxn)(
+        TransactionHandle, DesiredAccess, ObjectAttributes, Uow, TmHandle,
+        CreateOptions, IsolationLevel, IsolationFlags, Timeout, Description);
+    LOG_EVENT_START
+    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
+    logBuf->Entries[index].Param3 = (ULONG64)TmHandle;
+    logBuf->Entries[index].Param4 = (ULONG64)CreateOptions;
+    logBuf->Entries[index].Param5 = (ULONG64)IsolationLevel;
+    logBuf->Entries[index].Param6 = (ULONG64)IsolationFlags;
+    if (NT_SUCCESS(status) && TransactionHandle) {
+        __try {
+            HANDLE outH = *TransactionHandle;
+            logBuf->Entries[index].Param1 = (ULONG64)outH;
+            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+        } __except(1){}
+    }
+    if (Description) CopyStringSafe(logBuf->Entries[index].DataPayload, Description);
+    else if (ObjectAttributes) CopyStringSafe(logBuf->Entries[index].DataPayload, ObjectAttributes->ObjectName);
+    LOG_EVENT_END(g_SSN_NtCreateTxn)
+    return status;
+}
+
 // ===================================================================
 // Win32k SSDT Hooks (Shadow Table for GUI Injection Detection)
 // ===================================================================
@@ -3443,6 +3766,14 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject) {
         REMOVE_HOOK(NtCreateSection) REMOVE_HOOK(NtOpenSection) REMOVE_HOOK(NtCreateProcessEx)
         REMOVE_HOOK(NtCreateUserProcess)
         REMOVE_HOOK(NtAddAtom) REMOVE_HOOK(NtQueryInfoAtom) REMOVE_HOOK(NtOpenThread)
+        REMOVE_HOOK(NtAdjustPrivToken) REMOVE_HOOK(NtImpersonateAnonToken)
+        REMOVE_HOOK(NtFilterToken) REMOVE_HOOK(NtSetInfoToken)
+        REMOVE_HOOK(NtAlpcConnect) REMOVE_HOOK(NtSecureConnect)
+        REMOVE_HOOK(NtAlpcSendRecv) REMOVE_HOOK(NtCreateNamedPipe)
+        REMOVE_HOOK(NtCreateWaitPort) REMOVE_HOOK(NtReplyWaitRecvPort)
+        REMOVE_HOOK(NtSetSysInfo) REMOVE_HOOK(NtSysDebugCtl)
+        REMOVE_HOOK(NtRaiseHardErr) REMOVE_HOOK(NtCreateSymLink)
+        REMOVE_HOOK(NtAssignJob) REMOVE_HOOK(NtCreateTxn)
     }
 #if defined(NANGA_ENABLE_WIN32K_HOOKS)
     // Remove Win32k SSDT hooks
@@ -3577,6 +3908,26 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         INSTALL_HOOK_UM(NtAddAtom,        L"ZwAddAtom",                "NtAddAtom")
         INSTALL_HOOK_UM(NtQueryInfoAtom,  L"ZwQueryInformationAtom",   "NtQueryInformationAtom")
         INSTALL_HOOK(NtOpenThread, L"ZwOpenThread")
+        // Token / privilege manipulation — ntdll fallback for stubs not name-
+        // exported by ntoskrnl on Win10 19045+.
+        INSTALL_HOOK_UM(NtAdjustPrivToken,    L"ZwAdjustPrivilegesToken",    "NtAdjustPrivilegesToken")
+        INSTALL_HOOK_UM(NtImpersonateAnonToken,L"ZwImpersonateAnonymousToken","NtImpersonateAnonymousToken")
+        INSTALL_HOOK_UM(NtFilterToken,        L"ZwFilterToken",              "NtFilterToken")
+        INSTALL_HOOK_UM(NtSetInfoToken,       L"ZwSetInformationToken",      "NtSetInformationToken")
+        // ALPC / legacy LPC / named pipe — C2 channel telemetry
+        INSTALL_HOOK_UM(NtAlpcConnect,        L"ZwAlpcConnectPort",          "NtAlpcConnectPort")
+        INSTALL_HOOK_UM(NtSecureConnect,      L"ZwSecureConnectPort",        "NtSecureConnectPort")
+        INSTALL_HOOK_UM(NtAlpcSendRecv,       L"ZwAlpcSendWaitReceivePort",  "NtAlpcSendWaitReceivePort")
+        INSTALL_HOOK_UM(NtCreateNamedPipe,    L"ZwCreateNamedPipeFile",      "NtCreateNamedPipeFile")
+        INSTALL_HOOK_UM(NtCreateWaitPort,     L"ZwCreateWaitablePort",       "NtCreateWaitablePort")
+        INSTALL_HOOK_UM(NtReplyWaitRecvPort,  L"ZwReplyWaitReceivePort",     "NtReplyWaitReceivePort")
+        // System info / debug / hard error / symlink / job / TxF
+        INSTALL_HOOK_UM(NtSetSysInfo,         L"ZwSetSystemInformation",     "NtSetSystemInformation")
+        INSTALL_HOOK_UM(NtSysDebugCtl,        L"ZwSystemDebugControl",       "NtSystemDebugControl")
+        INSTALL_HOOK_UM(NtRaiseHardErr,       L"ZwRaiseHardError",           "NtRaiseHardError")
+        INSTALL_HOOK_UM(NtCreateSymLink,      L"ZwCreateSymbolicLinkObject", "NtCreateSymbolicLinkObject")
+        INSTALL_HOOK_UM(NtAssignJob,          L"ZwAssignProcessToJobObject", "NtAssignProcessToJobObject")
+        INSTALL_HOOK_UM(NtCreateTxn,          L"ZwCreateTransaction",        "NtCreateTransaction")
 #if defined(NANGA_ENABLE_WIN32K_HOOKS)
         // Win32k SSDT hooks (GUI injection detection). Deferred if no GUI process exists yet.
         g_Win32kSSDT = LocateWin32kSSDT();
