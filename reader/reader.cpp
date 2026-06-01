@@ -151,6 +151,10 @@ static std::string DumpWrittenMemory(DWORD targetPid, ULONG64 baseAddr,
     return fname;
 }
 BOOL g_Verbose = FALSE;
+// EDR mode: capture every PID system-wide. No target argument required.
+// At replay time the trackedSnapshot filter is bypassed so every PID's
+// events land in the JSONL. Output goes to C:\NangaData\EDR-<TIMESTAMP>\.
+BOOL g_EdrMode = FALSE;
 
 // ===================================================================
 // Forward declarations — ETW-TI code (defined later) uses these
@@ -3118,6 +3122,9 @@ static void PrintUsage() {
     printf("      kernel, then resume — captures every syscall from t=0.\n");
     printf("      NOTE: -s is greedy. All flags MUST come BEFORE -s; anything\n");
     printf("            after -s is forwarded to the spawned process.\n");
+    printf("  reader.exe [options] --edr\n");
+    printf("      EDR mode: capture every PID system-wide (no target filter).\n");
+    printf("      Output goes to C:\\NangaData\\EDR-<TIMESTAMP>\\.\n");
     printf("  -v, --verbose      Enable verbose console output (event log, banners).\n");
     printf("  -l, --low-layers   Enable IP Packet and MAC Ethernet monitoring\n");
     printf("                     (high volume; disabled by default).\n");
@@ -3187,6 +3194,8 @@ int main(int argc, char* argv[]) {
             etwTiSystem = TRUE;  // marker: we're already running as SYSTEM
         } else if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--user-injection") == 0) {
             g_UserInjection = TRUE;
+        } else if (strcmp(argv[i], "--edr") == 0 || strcmp(argv[i], "-E") == 0) {
+            g_EdrMode = TRUE;
         } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--spawn") == 0) {
             // Everything after -s is the command line for the new process.
             spawnMode = TRUE;
@@ -3206,8 +3215,17 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (!spawnMode && targetPid == 0) { PrintUsage(); return 1; }
+    if (!spawnMode && !g_EdrMode && targetPid == 0) { PrintUsage(); return 1; }
     if (spawnMode && spawnCmdLine.empty()) { printf("[!] -s requires a command.\n"); PrintUsage(); return 1; }
+    if (g_EdrMode && (spawnMode || targetPid != 0)) {
+        printf("[!] --edr is mutually exclusive with <PID> and -s/--spawn.\n");
+        PrintUsage();
+        return 1;
+    }
+    if (g_EdrMode && g_UserInjection) {
+        printf("[!] --edr disables -i (no target chain to inject into).\n");
+        g_UserInjection = FALSE;
+    }
 
     g_Verbose = verboseMode;
     SetConsoleOutputCP(CP_UTF8);
@@ -3262,7 +3280,9 @@ int main(int argc, char* argv[]) {
     if (!buf) { printf("[!] MapViewOfFile failed\n"); CloseHandle(hSection); return 1; }
     g_LogBuf = buf;
 
-    if (g_UserInjection) {
+    if (g_UserInjection || g_EdrMode) {
+        // EDR mode reuses the InjectorPid suppression to keep the reader's
+        // own syscalls out of the system-wide capture.
         buf->InjectorPid = GetCurrentProcessId();
     }
 
@@ -3293,34 +3313,54 @@ int main(int argc, char* argv[]) {
         if (verboseMode) printf("[+] Spawned PID %u (suspended): %s\n", targetPid, spawnCmdLine.c_str());
     }
 
-    // Build C:\NangaData\<PID>-<ProcessName>\<PID>_<YYYYMMDD_HHMMSS>.jsonl now
-    // that the PID is known. Putting every run in its own subfolder keeps the
-    // .jsonl + .bin intermediate + writevm_*.bin dumps from intermixing across
-    // analyses. ProcessName is resolved via QueryFullProcessImageName (works
-    // even on the CREATE_SUSPENDED child) with a cmdline fallback for the
-    // race where the suspended process has no module loaded yet.
+    // Build per-run output directory now that the PID (or EDR mode) is known.
+    // Putting every run in its own subfolder keeps the .jsonl + .bin
+    // intermediate + writevm_*.bin dumps from intermixing across analyses.
+    //
+    //   Targeted modes:   C:\NangaData\<PID>-<ProcessName>\<PID>_<TS>.jsonl
+    //                     ProcessName via QueryFullProcessImageName (works on
+    //                     the CREATE_SUSPENDED child) with cmdline fallback.
+    //   EDR mode:         C:\NangaData\EDR-<TS>\EDR_<TS>.jsonl
+    //                     No target PID at all — every process is captured.
     char filename[MAX_PATH];
     char rawFilename[MAX_PATH];
     {
         const char* root = "C:\\NangaData";
         CreateDirectoryA(root, NULL); // top-level no-op if it already exists
 
-        std::string procName = FetchImageFromOs(targetPid);
-        if (procName.empty() && spawnMode) procName = BasenameFromCmdline(spawnCmdLine);
-        if (procName.empty()) procName = "unknown";
-        procName = SanitizeForPath(procName);
-
-        char runDir[MAX_PATH];
-        snprintf(runDir, sizeof(runDir), "%s\\%u-%s", root, targetPid, procName.c_str());
-        CreateDirectoryA(runDir, NULL); // per-run no-op if duplicate PID-name reuses
-        g_DumpDir = runDir;  // memory dumps land in the same per-run directory
-
         SYSTEMTIME st; GetLocalTime(&st);
-        snprintf(filename, sizeof(filename),
-                 "%s\\%u_%04d%02d%02d_%02d%02d%02d.jsonl",
-                 runDir, targetPid,
-                 st.wYear, st.wMonth, st.wDay,
-                 st.wHour, st.wMinute, st.wSecond);
+        char runDir[MAX_PATH];
+
+        if (g_EdrMode) {
+            snprintf(runDir, sizeof(runDir),
+                     "%s\\EDR-%04d%02d%02d_%02d%02d%02d",
+                     root,
+                     st.wYear, st.wMonth, st.wDay,
+                     st.wHour, st.wMinute, st.wSecond);
+            CreateDirectoryA(runDir, NULL);
+            g_DumpDir = runDir;
+            snprintf(filename, sizeof(filename),
+                     "%s\\EDR_%04d%02d%02d_%02d%02d%02d.jsonl",
+                     runDir,
+                     st.wYear, st.wMonth, st.wDay,
+                     st.wHour, st.wMinute, st.wSecond);
+        } else {
+            std::string procName = FetchImageFromOs(targetPid);
+            if (procName.empty() && spawnMode) procName = BasenameFromCmdline(spawnCmdLine);
+            if (procName.empty()) procName = "unknown";
+            procName = SanitizeForPath(procName);
+
+            snprintf(runDir, sizeof(runDir), "%s\\%u-%s",
+                     root, targetPid, procName.c_str());
+            CreateDirectoryA(runDir, NULL);
+            g_DumpDir = runDir;
+
+            snprintf(filename, sizeof(filename),
+                     "%s\\%u_%04d%02d%02d_%02d%02d%02d.jsonl",
+                     runDir, targetPid,
+                     st.wYear, st.wMonth, st.wDay,
+                     st.wHour, st.wMinute, st.wSecond);
+        }
     }
     g_JsonFile = fopen(filename, "w");
     if (!g_JsonFile) {
@@ -3369,7 +3409,22 @@ int main(int argc, char* argv[]) {
     // Register target PID with the kernel using the same atomic protocol
     // (InterlockedIncrement + slot write) that the kernel's AddTrackedPid
     // uses. With TrackedPids freshly zeroed above, this lands in slot 0.
-    {
+    //
+    // EDR mode skips this — there's no target. The kernel's LOG_EVENT_START
+    // only checks CaptureEnabled (not IsTrackedPid), so events for every PID
+    // still flow into the ring. We also stub a sentinel slot with the reader's
+    // own PID so the "driver liveness" check below (PidCount==0 => exit) does
+    // not fire on the very first iteration. Reader-PID events are suppressed
+    // by InjectorPid, so this sentinel costs nothing.
+    if (g_EdrMode) {
+        // Sentinel: push reader's own PID into TrackedPids so PidCount is
+        // non-zero and the driver-liveness check below doesn't spuriously
+        // exit. Reader's syscalls are already suppressed via InjectorPid
+        // (set earlier), so this slot never produces output.
+        LONG idx = InterlockedIncrement(&buf->PidCount) - 1;
+        if (idx < MAX_TRACKED_PIDS) buf->TrackedPids[idx] = GetCurrentProcessId();
+        else InterlockedDecrement(&buf->PidCount);
+    } else {
         BOOL alreadyTracked = FALSE;
         for (LONG i = 0; i < buf->PidCount && i < MAX_TRACKED_PIDS; i++) {
             if (buf->TrackedPids[i] == targetPid) { alreadyTracked = TRUE; break; }
@@ -3384,8 +3439,9 @@ int main(int argc, char* argv[]) {
     // Auto-track the DNS Client service PID.  DNS queries on Windows are
     // typically sent by the DNS Client service (svchost.exe), not by the
     // application itself.  WFP attributes the query to the service PID,
-    // so we must track it to see DNS/UDP events.
-    {
+    // so we must track it to see DNS/UDP events. EDR mode captures every
+    // PID system-wide, so this auto-track is redundant there.
+    if (!g_EdrMode) {
         SC_HANDLE hScm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ENUMERATE_SERVICE);
         if (hScm) {
             SC_HANDLE hSvc = OpenServiceA(hScm, "Dnscache", SERVICE_QUERY_STATUS);
@@ -3448,7 +3504,9 @@ int main(int argc, char* argv[]) {
     }
 
     // Seed the process table with the root PID so the tree always anchors.
-    UpsertProc(targetPid, nullptr, 0);
+    // EDR mode has no single root — the table populates organically from the
+    // first event per PID, so the seed call is a no-op there.
+    if (!g_EdrMode) UpsertProc(targetPid, nullptr, 0);
 
     if (spawnMode) {
         // Now safe to release the child — every syscall from here is logged.
@@ -3460,11 +3518,14 @@ int main(int argc, char* argv[]) {
     if (verboseMode) {
         printf("[========================================================]\n");
         printf("    ULTIMATE Nanga DECODER (CORE + MINIFILTER)\n");
-        printf("    Root PID: %u%s\n", targetPid, spawnMode ? " (spawned)" : "");
+        if (g_EdrMode)
+            printf("    Mode: EDR (system-wide capture)\n");
+        else
+            printf("    Root PID: %u%s\n", targetPid, spawnMode ? " (spawned)" : "");
         printf("    Logging to: %s\n", filename);
         printf("[========================================================]\n\n");
     } else {
-        printf("[+] Logging to: %s\n", filename);
+        printf("[+] Logging to: %s%s\n", filename, g_EdrMode ? " (EDR mode)" : "");
     }
 
     while (g_KeepRunning) {
@@ -3665,9 +3726,10 @@ int main(int argc, char* argv[]) {
             // Seed the target-chain set for the per-record "direct" flag.
             // It grows as we walk ProcessCreate events whose parent is
             // already in the chain (see the SSN==0x888 check inside the
-            // replay loop below).
+            // replay loop below). EDR mode has no single root — leave the
+            // set empty so the per-record "direct" flag is uniformly false.
             g_TargetChain.clear();
-            g_TargetChain.insert(targetPid);
+            if (!g_EdrMode) g_TargetChain.insert(targetPid);
 
             unsigned __int64 totalEntries = 0, keptEntries = 0, incompleteEntries = 0;
             unsigned __int64 binOffset = 0;
@@ -3711,8 +3773,9 @@ int main(int argc, char* argv[]) {
                     if (trackedSnapshot.count(parentPid)) trackedSnapshot.insert(childPid);
                 }
 
-                // PID filtering
-                if (!trackedSnapshot.count(rec.ProcessId)) continue;
+                // PID filtering. EDR mode bypasses the tracked-snapshot
+                // filter entirely — every PID's events flow through to JSONL.
+                if (!g_EdrMode && !trackedSnapshot.count(rec.ProcessId)) continue;
 
                 // PID/SSN validation (moved from live drain)
                 BOOL isWfpNoPid = (rec.SSN >= 0x4E09 && rec.SSN <= 0x4E0E);
