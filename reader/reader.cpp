@@ -15,66 +15,154 @@
 #include <unordered_set>
 #include <evntrace.h>
 #include <tdh.h>
+#include <algorithm>
+#include <intrin.h>
 
 #include "../nanga_shared.h"
+#include "nanga_compress.h"
+#include "nanga_detect.h"
+#include "nanga_pcapng.h"
+#include "nanga_procinfo.h"
 
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "tdh.lib")
 
-static_assert(sizeof(SYSCALL_LOG_ENTRY) == 854, "wire format drift");
+static_assert(sizeof(SYSCALL_LOG_ENTRY) == 920, "wire format drift");
 
 volatile BOOL g_KeepRunning = TRUE;
 static PSYSCALL_LOG_BUFFER g_LogBuf = NULL;
 FILE* g_JsonFile = NULL;
-// Binary intermediate: during capture the drain loop fwrite()s raw 854-byte
-// SYSCALL_LOG_ENTRY records here at ~50 ns each, deferring all JSON
-// formatting to stop time. At stop we read this back and run each record
-// through the existing ProcessEntry → JSON path, gated by the final
-// TrackedPids snapshot. Throughput jumped ~100× vs the previous "format
-// JSON during drain" path which couldn't keep up with capture-all kernel
-// production rates (saw 1M events/sec sustained, drained only ~33k/s).
-FILE* g_RawBinFile = NULL;
-// g_RawJsonFile is now the "current JSON emit target" used INSIDE
-// ProcessEntry. Stays NULL during capture so the emit block short-circuits.
-// At stop we point it at g_JsonFile and replay the .bin through ProcessEntry
-// only for entries whose PID survives the TrackedPids filter.
+static NangaBinWriter    g_BinWriter;
+static NangaDetector     g_Detector;
+static NangaPcapngWriter g_PcapWriter;
+static NangaProcEnricher g_ProcEnricher;
+static BOOL     g_PcapEnabled     = TRUE;
+static BOOL     g_AutoAnalyze     = TRUE;
+static BOOL     g_CompressEnabled = TRUE;
+static uint64_t g_MaxDiskMb       = 512;
 FILE* g_RawJsonFile = NULL;
 static std::string g_DumpDir;                              // C:\NangaData
 static std::unordered_map<DWORD, HANDLE> g_TargetHandles;  // pid -> PROCESS_VM_READ handle (cached)
+static CRITICAL_SECTION g_TargetHandlesLock;
+static volatile BOOL g_TargetHandlesLockInit = FALSE;
 static const SIZE_T NANGA_DUMP_CAP = 16 * 1024 * 1024;     // 16 MB hard cap per write
 static std::string DumpWrittenMemory(DWORD targetPid, ULONG64 baseAddr,
-                                     ULONG64 size, ULONG64 timestamp);
+                                     ULONG64 size, ULONG64 timestamp,
+                                     const char* prefix = "writevm");
 
-// Lightweight PID→image table for the injection loop. Populated during batch
-// drain from the kernel's 15-char ImageName (no OS lookup). The full ProcInfo
-// table (g_procs) is rebuilt at stop-time replay inside ProcessEntry.
-//
-// Cross-thread: written by the dedicated drain thread, read by the main
-// thread's injection loop — protected by g_ProcImagesLock.
+static HANDLE GetOrOpenTargetProcess(DWORD pid) {
+    if (!pid) return NULL;
+    if (g_TargetHandlesLockInit) EnterCriticalSection(&g_TargetHandlesLock);
+    HANDLE h = NULL;
+    auto it = g_TargetHandles.find(pid);
+    if (it != g_TargetHandles.end()) {
+        h = it->second;
+    } else {
+        h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        g_TargetHandles[pid] = h;
+    }
+    if (g_TargetHandlesLockInit) LeaveCriticalSection(&g_TargetHandlesLock);
+    return h;
+}
+
+static bool IsAddressUnbackedPrivate(DWORD pid, ULONG64 addr) {
+    if (!pid || addr < 0x10000 || addr >= 0x7FFFFFFFFFFFULL) return false;
+    HANDLE h = GetOrOpenTargetProcess(pid);
+    if (!h) return false;
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (VirtualQueryEx(h, (LPCVOID)(uintptr_t)addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+        return (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE);
+    }
+    return false;
+}
+
+// Convert NT device path (\Device\HarddiskVolume3\foo) -> Win32 path (C:\foo)
+static std::string NtPathToDosPath(const std::string& ntPath) {
+    if (ntPath.rfind("\\Device\\", 0) != 0) return ntPath;
+    char drives[512] = { 0 };
+    DWORD n = GetLogicalDriveStringsA(sizeof(drives) - 1, drives);
+    for (DWORD i = 0; i < n; ) {
+        char drive[4] = { drives[i], ':', 0, 0 };
+        char dev[MAX_PATH] = { 0 };
+        if (QueryDosDeviceA(drive, dev, MAX_PATH) > 0) {
+            size_t dlen = strlen(dev);
+            if (_strnicmp(ntPath.c_str(), dev, dlen) == 0 &&
+                (ntPath.size() == dlen || ntPath[dlen] == '\\')) {
+                return std::string(drive) + ntPath.substr(dlen);
+            }
+        }
+        while (i < n && drives[i] != '\0') i++;
+        i++;
+    }
+    return ntPath;
+}
+
+static std::string SnapshotFileBeforeDelete(const std::string& ntPath, DWORD pid, LONGLONG ts) {
+    std::string dosPath = NtPathToDosPath(ntPath);
+    HANDLE hIn = CreateFileA(dosPath.c_str(), GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hIn == INVALID_HANDLE_VALUE) return std::string();
+
+    LARGE_INTEGER fsz = {};
+    if (!GetFileSizeEx(hIn, &fsz) || fsz.QuadPart <= 0 || (SIZE_T)fsz.QuadPart > NANGA_DUMP_CAP) {
+        CloseHandle(hIn);
+        return std::string();
+    }
+
+    std::vector<BYTE> buf((SIZE_T)fsz.QuadPart);
+    DWORD got = 0;
+    if (!ReadFile(hIn, buf.data(), (DWORD)buf.size(), &got, NULL) || got == 0) {
+        CloseHandle(hIn);
+        return std::string();
+    }
+    CloseHandle(hIn);
+
+    size_t slash = dosPath.find_last_of("\\/");
+    std::string base = (slash != std::string::npos) ? dosPath.substr(slash + 1) : dosPath;
+    for (char& c : base) {
+        if (c < 0x20 || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') c = '_';
+    }
+    if (base.size() > 64) base.resize(64);
+
+    char fname[MAX_PATH];
+    snprintf(fname, sizeof(fname), "%s\\deleted_%I64u_pid%lu_%s",
+             g_DumpDir.c_str(), (unsigned long long)ts, (unsigned long)pid, base.c_str());
+    FILE* fp = fopen(fname, "wb");
+    if (!fp) return std::string();
+    fwrite(buf.data(), 1, got, fp);
+    fclose(fp);
+
+    g_Detector.ScanDumpedBuffer(pid, fname, buf.data(), got);
+    return fname;
+}
+
 static std::unordered_map<DWORD, std::string> g_procImages;
 static CRITICAL_SECTION g_ProcImagesLock;
 static volatile BOOL g_ProcImagesLockInit = FALSE;
 
-// Dedicated drain thread. Single responsibility: read WriteIndex, fwrite raw
-// entries to the .bin intermediate, harvest PIDs into g_procImages and dispatch
-// NtWriteVM dumps. Decoupled from the main loop's injection-scheduling work so
-// that CreateProcess / WaitForSingleObject stalls there can't let the kernel
-// lap the ring buffer.
 static HANDLE g_hDrainThread = NULL;
 static volatile BOOL g_DrainExit = FALSE;
 
-// Async NtWriteVM dump worker — offloads live ReadProcessMemory + file write
-// so the drain loop never blocks on target-process I/O.
+enum DumpKind {
+    DUMP_WRITEVM     = 0,
+    DUMP_UNPACKED    = 1,
+    DUMP_FILE_DELETE = 2,
+    DUMP_ENRICH_PID  = 3,
+};
+
 struct DumpRequest {
+    DumpKind kind;
     DWORD targetPid;
     ULONG64 baseAddr;
     ULONG64 size;
     LONGLONG timestamp;
-    unsigned __int64 binOffset;   // byte offset of this entry in the .bin file
+    uint64_t logicalId;
+    std::string filePath;
 };
 static std::vector<DumpRequest> g_DumpQueue;
 static CRITICAL_SECTION g_DumpQueueLock;
-static std::unordered_map<unsigned __int64, std::string> g_DumpPaths;
+static std::unordered_map<uint64_t, std::string> g_DumpPaths;
 static HANDLE g_hDumpThread = NULL;
 static volatile BOOL g_DumpThreadRunning = FALSE;
 static volatile BOOL g_DumpLockInit = FALSE;
@@ -85,17 +173,26 @@ static DWORD WINAPI DumpWorkerThread(LPVOID) {
         BOOL hasWork = FALSE;
         EnterCriticalSection(&g_DumpQueueLock);
         if (!g_DumpQueue.empty()) {
-            req = g_DumpQueue.back();
+            req = std::move(g_DumpQueue.back());
             g_DumpQueue.pop_back();
             hasWork = TRUE;
         }
         LeaveCriticalSection(&g_DumpQueueLock);
         if (hasWork) {
-            std::string path = DumpWrittenMemory(req.targetPid, req.baseAddr,
-                                                  req.size, req.timestamp);
+            if (req.kind == DUMP_ENRICH_PID) {
+                g_ProcEnricher.EnrichPidOnce(req.targetPid, req.filePath);
+                continue;
+            }
+            std::string path;
+            if (req.kind == DUMP_FILE_DELETE) {
+                path = SnapshotFileBeforeDelete(req.filePath, req.targetPid, req.timestamp);
+            } else {
+                const char* prefix = (req.kind == DUMP_UNPACKED) ? "unpacked" : "writevm";
+                path = DumpWrittenMemory(req.targetPid, req.baseAddr, req.size, req.timestamp, prefix);
+            }
             if (!path.empty()) {
                 EnterCriticalSection(&g_DumpQueueLock);
-                g_DumpPaths[req.binOffset] = path;
+                g_DumpPaths[req.logicalId] = path;
                 LeaveCriticalSection(&g_DumpQueueLock);
             }
         } else {
@@ -105,30 +202,20 @@ static DWORD WINAPI DumpWorkerThread(LPVOID) {
     return 0;
 }
 
-static void SubmitDumpRequest(DWORD targetPid, ULONG64 baseAddr, ULONG64 size,
-                              LONGLONG timestamp, unsigned __int64 binOffset) {
-    if (!g_DumpLockInit || size > NANGA_DUMP_CAP) return;
-    DumpRequest req = { targetPid, baseAddr, size, timestamp, binOffset };
+static void SubmitDumpRequest(DumpKind kind, DWORD targetPid, ULONG64 baseAddr, ULONG64 size,
+                              LONGLONG timestamp, uint64_t logicalId, const std::string& filePath = "") {
+    if (!g_DumpLockInit) return;
+    if (kind != DUMP_FILE_DELETE && kind != DUMP_ENRICH_PID && (size == 0 || size > NANGA_DUMP_CAP)) return;
+    DumpRequest req = { kind, targetPid, baseAddr, size, timestamp, logicalId, filePath };
     EnterCriticalSection(&g_DumpQueueLock);
-    if (g_DumpQueue.size() < 4096) g_DumpQueue.push_back(req);
+    if (g_DumpQueue.size() < 4096) g_DumpQueue.push_back(std::move(req));
     LeaveCriticalSection(&g_DumpQueueLock);
 }
 
-// On NtWriteVirtualMemory, snapshot the bytes that just landed in the
-// target's address space and write them to a side file so the analyst has
-// the exact written payload (shellcode / patched bytes / dropped data).
-// Returns the file path on success, or "" if anything failed (target gone,
-// page no longer mapped, size out of range, etc.).
 static std::string DumpWrittenMemory(DWORD targetPid, ULONG64 baseAddr,
-                                     ULONG64 size, ULONG64 timestamp) {
+                                     ULONG64 size, ULONG64 timestamp, const char* prefix) {
     if (!targetPid || !baseAddr || !size || size > NANGA_DUMP_CAP) return std::string();
-    HANDLE h;
-    auto it = g_TargetHandles.find(targetPid);
-    if (it != g_TargetHandles.end()) h = it->second;
-    else {
-        h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, targetPid);
-        g_TargetHandles[targetPid] = h;  // cache even NULL so we don't retry
-    }
+    HANDLE h = GetOrOpenTargetProcess(targetPid);
     if (!h) return std::string();
 
     std::vector<BYTE> buf((SIZE_T)size);
@@ -138,16 +225,19 @@ static std::string DumpWrittenMemory(DWORD targetPid, ULONG64 baseAddr,
 
     char fname[MAX_PATH];
     snprintf(fname, sizeof(fname),
-             "%s\\writevm_%I64u_pid%lu_at%I64X_%Iu.bin",
+             "%s\\%s_%I64u_pid%lu_at%I64X_%Iu.bin",
              g_DumpDir.c_str(),
+             prefix ? prefix : "writevm",
              (unsigned long long)timestamp,
-             targetPid,
+             (unsigned long)targetPid,
              (unsigned long long)baseAddr,
              got);
     FILE* fp = fopen(fname, "wb");
     if (!fp) return std::string();
     fwrite(buf.data(), 1, got, fp);
     fclose(fp);
+
+    g_Detector.ScanDumpedBuffer(targetPid, fname, buf.data(), got);
     return fname;
 }
 BOOL g_Verbose = FALSE;
@@ -443,6 +533,9 @@ static_assert(sizeof(AgentFrameHeader) == 32, "agent frame header drift");
 #define AGENT_EV_WININET_IN    10u
 #define AGENT_EV_SOCKET_OUT    11u
 #define AGENT_EV_SOCKET_IN     12u
+#define AGENT_EV_DNS_QUERY     13u
+#define AGENT_EV_OPENSSL_OUT   14u
+#define AGENT_EV_OPENSSL_IN    15u
 #define AGENT_MAX_PAYLOAD      65536u
 
 static const char* AgentEventName(uint32_t e) {
@@ -459,37 +552,35 @@ static const char* AgentEventName(uint32_t e) {
         case AGENT_EV_WININET_IN:    return "WININET_IN";
         case AGENT_EV_SOCKET_OUT:    return "SOCKET_OUT";
         case AGENT_EV_SOCKET_IN:     return "SOCKET_IN";
+        case AGENT_EV_DNS_QUERY:     return "DNS_QUERY";
+        case AGENT_EV_OPENSSL_OUT:   return "OPENSSL_OUT";
+        case AGENT_EV_OPENSSL_IN:    return "OPENSSL_IN";
         default:                     return "unknown";
     }
 }
 
-// Returns true for the event families that carry a (stream_id, seq, bytes)
-// triple — TLS, WinHttp, WinInet, Winsock.  These all get JSONL records with
-// stream_id + seq + bytes_len + hex `data`.
 static bool AgentEventIsStream(uint32_t e) {
     return e == AGENT_EV_TLS_OUT_PLAIN || e == AGENT_EV_TLS_IN_PLAIN ||
            e == AGENT_EV_TLS_HOST      ||
            e == AGENT_EV_WINHTTP_OUT   || e == AGENT_EV_WINHTTP_IN ||
            e == AGENT_EV_WININET_OUT   || e == AGENT_EV_WININET_IN ||
-           e == AGENT_EV_SOCKET_OUT    || e == AGENT_EV_SOCKET_IN;
+           e == AGENT_EV_SOCKET_OUT    || e == AGENT_EV_SOCKET_IN ||
+           e == AGENT_EV_OPENSSL_OUT   || e == AGENT_EV_OPENSSL_IN;
 }
 
-// Returns true if this event carries a binary payload that should be
-// hex-encoded into the JSON `data` field (everything stream-y *except*
-// TLS_HOST, whose payload is the hostname string).
 static bool AgentEventHasHexBody(uint32_t e) {
     return e == AGENT_EV_TLS_OUT_PLAIN || e == AGENT_EV_TLS_IN_PLAIN ||
            e == AGENT_EV_WINHTTP_OUT   || e == AGENT_EV_WINHTTP_IN ||
            e == AGENT_EV_WININET_OUT   || e == AGENT_EV_WININET_IN ||
-           e == AGENT_EV_SOCKET_OUT    || e == AGENT_EV_SOCKET_IN;
+           e == AGENT_EV_SOCKET_OUT    || e == AGENT_EV_SOCKET_IN ||
+           e == AGENT_EV_OPENSSL_OUT   || e == AGENT_EV_OPENSSL_IN;
 }
 
-// Returns true if this event family is an *outbound* HTTP-ish flow that
-// might carry a `Host:` header worth sniffing for stream→host attribution.
 static bool AgentEventIsHttpOut(uint32_t e) {
     return e == AGENT_EV_TLS_OUT_PLAIN ||
            e == AGENT_EV_WINHTTP_OUT   ||
-           e == AGENT_EV_WININET_OUT;
+           e == AGENT_EV_WININET_OUT   ||
+           e == AGENT_EV_OPENSSL_OUT;
 }
 
 // Hex-encode `n` bytes from `p` into `out` (lowercase).  Used for the JSON
@@ -514,13 +605,15 @@ static BOOL ReadExactFromPipe(HANDLE h, void* dst, DWORD n) {
     return TRUE;
 }
 
-static BOOL IsSafeToInject(DWORD pid) {
+static BOOL IsSafeToInject(DWORD pid, const std::string& imageHint) {
     if (pid == 0 || pid == 4) return FALSE;
     if (pid == GetCurrentProcessId()) return FALSE;
 
-    auto it = g_procs.find(pid);
-    if (it == g_procs.end()) return FALSE;            // unknown image — wait
-    const std::string& name = it->second.name;
+    std::string name = imageHint;
+    if (name.empty()) {
+        auto it = g_procs.find(pid);
+        if (it != g_procs.end()) name = it->second.name;
+    }
     if (name.empty() || name == "<unknown>") return FALSE;
 
     // Lowercase compare against the denylist. ASCII-only path; image names
@@ -1216,7 +1309,7 @@ static VOID WINAPI EtwTiEventCallback(PEVENT_RECORD ev) {
 
     if (pInfo && err == ERROR_SUCCESS) {
         // Structured property extraction via TdhGetEventInformation
-        USHORT propCount = pInfo->TopLevelPropertyCount;
+        USHORT propCount = (USHORT)pInfo->TopLevelPropertyCount;
         for (USHORT i = 0; i < propCount; i++) {
             ULONG64 val = 0;
             std::string str;
@@ -2567,9 +2660,12 @@ void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
     // Extract the direct-syscall flag before any SSN comparisons.
     // Bit 31 of the SSN field is set by the driver when the user-mode RIP
     // is outside ntdll.dll (indicating a direct/indirect syscall invocation).
-    BOOL isDirectSyscall = (e->SSN & SSN_FLAG_DIRECT_SYSCALL) != 0;
-    BOOL isDriverOrigin = (e->SSN & SSN_FLAG_DRIVER_ORIGIN) != 0;
-    ULONG rawSSN = e->SSN & ~(SSN_FLAG_DIRECT_SYSCALL | SSN_FLAG_DRIVER_ORIGIN);
+    BOOL isDirectSyscall   = (e->SSN & SSN_FLAG_DIRECT_SYSCALL) != 0;
+    BOOL isDriverOrigin    = (e->SSN & SSN_FLAG_DRIVER_ORIGIN) != 0;
+    BOOL isIndirectSyscall = (e->SSN & SSN_FLAG_INDIRECT_SYSCALL) != 0 || (e->EntryFlags & ENTRY_FLAG_INDIRECT_SYSCALL) != 0;
+    BOOL isWow64           = (e->SSN & SSN_FLAG_WOW64) != 0 || (e->EntryFlags & ENTRY_FLAG_WOW64) != 0;
+    BOOL isUnbackedCaller  = (e->EntryFlags & ENTRY_FLAG_UNBACKED_CALLER) != 0;
+    ULONG rawSSN = e->SSN & ~SSN_ALL_FLAGS_MASK;
     // Replace e->SSN with the masked version for all downstream logic.
     // The original e->SSN (with flag) is still available if needed.
     ULONG savedSSN = e->SSN;
@@ -2659,7 +2755,7 @@ void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
                 (unsigned long long)e->Param2, PidLabel((DWORD)e->Param1).c_str(), threadScope);
         }
     }
-    else if (e->SSN >= 0xF01 && e->SSN <= 0xF09) {
+    else if (e->SSN >= 0xF01 && e->SSN <= 0xF0A) {
         category = "FILE_SYSTEM";
         const char* api = "?";
         std::string params;
@@ -2705,6 +2801,11 @@ void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
             snprintf(tmp, sizeof(tmp), "minor=%llu len=%llu class=%s",
                 (unsigned long long)e->Param1, (unsigned long long)e->Param2,
                 DecodeFileInfoClass((ULONG)e->Param3));
+            params = tmp;
+        } else if (e->SSN == SSN_FS_DELETE_SNAPSHOT) {
+            api = "FileDeleteSnapshot";
+            snprintf(tmp, sizeof(tmp), "disp=%llu opts=0x%llX",
+                (unsigned long long)e->Param1, (unsigned long long)e->Param2);
             params = tmp;
         }
         eventName = api;
@@ -2902,9 +3003,10 @@ void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
             case SSN_DRIVER_IOCTL:  eventName = "DriverIoctl";  break;
             case SSN_DRIVER_IRP:    eventName = "DriverIrp";    break;
             case SSN_DRIVER_API:    eventName = "DriverApi";    break;
-            case SSN_DRIVER_LOAD:   eventName = "DriverLoad";   break;
-            case SSN_DRIVER_UNLOAD: eventName = "DriverUnload"; break;
-            default:                eventName = "DriverEvent"; break;
+            case SSN_DRIVER_LOAD:       eventName = "DriverLoad";      break;
+            case SSN_DRIVER_UNLOAD:     eventName = "DriverUnload";    break;
+            case SSN_DRIVER_IOCTL_DONE: eventName = "DriverIoctlDone"; break;
+            default:                    eventName = "DriverEvent";     break;
         }
         // DriverApi ships the hooked kernel API name in the payload as
         // "Api" (or "Api|object-name"). Use it as the event name so rows
@@ -2992,26 +3094,27 @@ void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
         std::string paramsJson  = BuildParamsJson(*e, eventName, category, rawPayload);
         std::string returnsJson = BuildReturnsJson(*e, eventName);
 
-        // For NtWriteVirtualMemory, snapshot the bytes that just landed in
-        // the target's address space and reference the file from this row.
-        // Use Returns.NumberOfBytesWritten when available (the actual
-        // committed size), else fall back to the requested length.
+        // Export WFP packets to PCAPNG if enabled
+        if (g_PcapEnabled && e->SSN >= 0x4E01 && e->SSN <= 0x4E08) {
+            g_PcapWriter.WriteWfpEvent(*e, eventName, image);
+        }
+
+        // Surface stashed forensic dump path (NtWriteVM, NtProtectVM unpack, or FileDeleteSnapshot)
         std::string dumpFile;
         std::string dumpFrag;
-        if (e->SSN != 0 && g_Map_NtWriteVM && e->SSN == g_Map_NtWriteVM) {
-            // Live capture stashed the dump path into DataPayload because the
-            // target process may have exited by the time we replay. The kernel
-            // hook for NtWriteVM doesn't touch DataPayload, so any non-zero
-            // first byte here is our stashed path. Fall back to a fresh dump
-            // only if no path was stashed (the live attempt failed AND the
-            // target somehow survived).
-            if (e->DataPayload[0] != 0) {
+        if (e->SSN != 0 && ((g_Map_NtWriteVM && e->SSN == g_Map_NtWriteVM) ||
+                            (g_Map_NtProtectVM && e->SSN == g_Map_NtProtectVM) ||
+                            e->SSN == SSN_FS_DELETE_SNAPSHOT ||
+                            (e->EntryFlags & ENTRY_FLAG_DELETE_SNAPSHOT))) {
+            if (e->DataPayload[0] != 0 &&
+                (strstr((const char*)e->DataPayload, "\\writevm_") ||
+                 strstr((const char*)e->DataPayload, "\\unpacked_") ||
+                 strstr((const char*)e->DataPayload, "\\deleted_"))) {
                 dumpFile = std::string((const char*)e->DataPayload);
-            } else {
-                ULONG64 sz = e->Returns.NumberOfBytesWritten ? e->Returns.NumberOfBytesWritten
-                                                              : e->Param4;
+            } else if (g_Map_NtWriteVM && e->SSN == g_Map_NtWriteVM) {
+                ULONG64 sz = e->Returns.NumberOfBytesWritten ? e->Returns.NumberOfBytesWritten : e->Param4;
                 DWORD pid = e->TargetProcessId ? e->TargetProcessId : e->ProcessId;
-                dumpFile = DumpWrittenMemory(pid, e->Param2, sz, e->Timestamp.QuadPart);
+                dumpFile = DumpWrittenMemory(pid, e->Param2, sz, e->Timestamp.QuadPart, "writevm");
             }
             if (!dumpFile.empty()) {
                 dumpFrag = ",\"dump_file\":\"" + EscapeJsonStr(dumpFile) + "\"";
@@ -3019,12 +3122,34 @@ void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
             }
         }
 
-        // Include direct_syscall flag if set
+        // Additive v2 security & forensic metadata flags
         std::string directFrag;
-        if (isDirectSyscall) directFrag = ",\"direct_syscall\":true";
-        // driver_origin: the call was made from the audited kernel driver's
-        // image (SSN bit 30, set by driver_audit.c's stack-scan attribution).
-        if (isDriverOrigin) directFrag += ",\"driver_origin\":true";
+        if (isDirectSyscall)   directFrag += ",\"direct_syscall\":true";
+        if (isIndirectSyscall) directFrag += ",\"indirect_syscall\":true";
+        if (isDriverOrigin)    directFrag += ",\"driver_origin\":true";
+        if (isWow64)           directFrag += ",\"wow64\":true";
+        if (isUnbackedCaller)  directFrag += ",\"unbacked_caller\":true";
+        if (rawSSN == 0x888 && (e->EntryFlags & ENTRY_FLAG_PPID_SPOOFED)) {
+            char spBuf[96];
+            snprintf(spBuf, sizeof(spBuf), ",\"ppid_spoofed\":true,\"real_creator_pid\":%llu",
+                     (unsigned long long)e->Param3);
+            directFrag += spBuf;
+        }
+        if (e->UserRip != 0) {
+            char ripBuf[48];
+            snprintf(ripBuf, sizeof(ripBuf), ",\"user_rip\":\"0x%llX\"", (unsigned long long)e->UserRip);
+            directFrag += ripBuf;
+        }
+        if (e->StackDepth > 0) {
+            directFrag += ",\"call_stack\":[";
+            UCHAR sd = e->StackDepth > MAX_STACK_FRAMES ? MAX_STACK_FRAMES : e->StackDepth;
+            for (UCHAR si = 0; si < sd; si++) {
+                char fb[32];
+                snprintf(fb, sizeof(fb), "%s\"0x%llX\"", si ? "," : "", (unsigned long long)e->StackFrames[si]);
+                directFrag += fb;
+            }
+            directFrag += "]";
+        }
 
         // Emit captured written bytes as hex (WrittenData from kernel).
         std::string writtenDataFrag;
@@ -3140,120 +3265,209 @@ static void PrintProcessTree() {
     printf("[==================================================================]\n");
 }
 
-// Dedicated drain thread body. The reader's main loop used to do both drain
-// and injection scheduling, so a stall inside InjectIntoPid /
-// WaitForSingleObject would let the kernel lap the 65536-slot ring (sustained
-// production peaks observed at >1 M events/sec). Splitting drain into its own
-// thread means even a multi-second injection stall can't cost us events: the
-// drain thread does nothing but memcpy + fwrite + cheap per-entry harvest,
-// running at memory-bandwidth speed.
+// Per-CPU seqlock drain thread: drains all RING_CPU_LANES independently with
+// zero torn reads (double-check Sequence before/after local copy), sorts each
+// batch by Timestamp, writes compact LZ4-compressed blocks to rotating .nbin
+// segments, updates g_procImages in one batched lock, runs live behavioral
+// detection, and dispatches forensic dumps (WriteVM, RWX unpack, pre-delete).
 static DWORD WINAPI DrainThread(LPVOID lpParam) {
     PSYSCALL_LOG_BUFFER buf = (PSYSCALL_LOG_BUFFER)lpParam;
-    LONG lastIndex = buf->WriteIndex;
+    LONG lastIdx[RING_CPU_LANES];
+    for (ULONG c = 0; c < RING_CPU_LANES; c++) {
+        lastIdx[c] = buf->Lanes[c].WriteIndex;
+    }
+
+    uint64_t nextLogicalId = 1;
+    std::vector<SYSCALL_LOG_ENTRY> batch;
+    batch.reserve(8192);
+    std::unordered_set<DWORD> seenLocalPids;
+    seenLocalPids.reserve(4096);
+    std::vector<std::pair<DWORD, std::string>> newPidImages;
+    newPidImages.reserve(256);
+
     while (!g_DrainExit) {
-        LONG current = buf->WriteIndex;
-        if (current != lastIndex) {
-            // Overflow guard: kernel produced more than RING_BUFFER_SIZE entries
-            // since our last drain — it wrapped past our read cursor and would
-            // revisit physical slots mid-rewrite. Drop the overflow window and
-            // only scan the freshest ring's worth of entries.
-            LONG newCount = current - lastIndex;
-            if (newCount > RING_BUFFER_SIZE) {
-                LONG lost = newCount - RING_BUFFER_SIZE;
+        batch.clear();
+        LONG maxLanePressure = 0;
+
+        for (ULONG c = 0; c < RING_CPU_LANES; c++) {
+            PCPU_RING_BUFFER lane = &buf->Lanes[c];
+            LONG current = lane->WriteIndex;
+            LONG newCount = current - lastIdx[c];
+            if (newCount <= 0) continue;
+
+            if (newCount > PER_CPU_RING_SIZE) {
+                LONG lost = newCount - PER_CPU_RING_SIZE;
                 InterlockedExchangeAdd(&buf->DroppedEvents, lost);
-                lastIndex = current - RING_BUFFER_SIZE;
-                newCount = RING_BUFFER_SIZE;
+                lastIdx[c] = current - PER_CPU_RING_SIZE;
+                newCount = PER_CPU_RING_SIZE;
             }
-            // Batch drain: compute the contiguous physical spans and fwrite them
-            // in one or two calls instead of per-entry. Entries with SSN==0
-            // (kernel mid-write) are included here and filtered at replay time.
-            LONG startPhys = lastIndex & (RING_BUFFER_SIZE - 1);
-            LONG endPhys   = current & (RING_BUFFER_SIZE - 1);
-            unsigned __int64 binBase = _ftelli64(g_RawBinFile);
-            if (endPhys > startPhys) {
-                fwrite(&buf->Entries[startPhys], sizeof(SYSCALL_LOG_ENTRY),
-                       endPhys - startPhys, g_RawBinFile);
-            } else if (endPhys < startPhys || (endPhys == 0 && newCount > 0)) {
-                SIZE_T firstCount = RING_BUFFER_SIZE - startPhys;
-                fwrite(&buf->Entries[startPhys], sizeof(SYSCALL_LOG_ENTRY),
-                       firstCount, g_RawBinFile);
-                if (endPhys > 0)
-                    fwrite(&buf->Entries[0], sizeof(SYSCALL_LOG_ENTRY),
-                           endPhys, g_RawBinFile);
-            }
-            // Lightweight harvest: image names for new PIDs (injection loop
-            // needs them) and async NtWriteVM memory-dump dispatch.
-            for (LONG i = lastIndex; i < current; i++) {
-                LONG idx = i & (RING_BUFFER_SIZE - 1);
-                PSYSCALL_LOG_ENTRY e = &buf->Entries[idx];
-                if (e->SSN == 0) continue;
-                if (e->ProcessId && e->ImageName[0]) {
-                    EnterCriticalSection(&g_ProcImagesLock);
-                    if (g_procImages.find(e->ProcessId) == g_procImages.end())
-                        g_procImages[e->ProcessId] = ImageBytesToString(e->ImageName);
-                    LeaveCriticalSection(&g_ProcImagesLock);
+            if (newCount > maxLanePressure) maxLanePressure = newCount;
+
+            LONG cursor = lastIdx[c];
+            for (; cursor < current; cursor++) {
+                ULONG slot = (ULONG)cursor & (PER_CPU_RING_SIZE - 1);
+                ULONG expectedSeq = (ULONG)cursor + 1;
+                const SYSCALL_LOG_ENTRY* src = &lane->Entries[slot];
+
+                ULONG seq1 = src->Sequence;
+                if (seq1 != expectedSeq) {
+                    // Either writer hasn't committed yet (seq1 < expectedSeq or 0)
+                    // or writer already wrapped past us (seq1 > expectedSeq).
+                    if (seq1 == 0 || (LONG)(seq1 - expectedSeq) < 0) {
+                        // Mid-write: wait briefly only if this is near the head; break lane for next tick
+                        break;
+                    }
+                    // Overwritten before read
+                    InterlockedIncrement(&buf->DroppedEvents);
+                    continue;
                 }
-                if (e->TargetProcessId && e->TargetImageName[0]) {
-                    EnterCriticalSection(&g_ProcImagesLock);
-                    if (g_procImages.find(e->TargetProcessId) == g_procImages.end())
-                        g_procImages[e->TargetProcessId] = ImageBytesToString(e->TargetImageName);
-                    LeaveCriticalSection(&g_ProcImagesLock);
+                _ReadBarrier();
+                SYSCALL_LOG_ENTRY local = *src;
+                _ReadBarrier();
+                ULONG seq2 = src->Sequence;
+                if (seq2 != expectedSeq) {
+                    // Torn read detected: writer lapped mid-copy!
+                    InterlockedIncrement(&buf->DroppedEvents);
+                    continue;
                 }
-                ULONG rawSSN = e->SSN & ~(SSN_FLAG_DIRECT_SYSCALL | SSN_FLAG_DRIVER_ORIGIN);
-                if (g_Map_NtWriteVM && rawSSN == g_Map_NtWriteVM &&
-                    e->TargetProcessId && e->TargetProcessId != e->ProcessId) {
-                    ULONG64 sz = e->Returns.NumberOfBytesWritten
-                        ? e->Returns.NumberOfBytesWritten : e->Param4;
-                    unsigned __int64 off = binBase + (i - lastIndex) * sizeof(SYSCALL_LOG_ENTRY);
-                    SubmitDumpRequest(e->TargetProcessId, e->Param2, sz,
-                                      e->Timestamp.QuadPart, off);
+                if (local.SSN != 0) {
+                    batch.push_back(local);
                 }
             }
-            lastIndex = current;
+            lastIdx[c] = cursor;
         }
-        // Adaptive sleep. With the main thread no longer competing, this
-        // thread can keep up with the kernel; sleep thresholds stay
-        // pressure-based so we don't burn CPU on idle systems.
-        LONG pressure = (LONG)(buf->WriteIndex - lastIndex);
-        if (pressure > RING_BUFFER_SIZE * 3 / 4)
-            continue;
-        else if (pressure > RING_BUFFER_SIZE / 4)
-            Sleep(0);
-        else
-            Sleep(1);
+
+        if (!batch.empty()) {
+            // Merge-order per-CPU events by KeQuerySystemTimePrecise timestamp
+            std::stable_sort(batch.begin(), batch.end(),
+                [](const SYSCALL_LOG_ENTRY& a, const SYSCALL_LOG_ENTRY& b) {
+                    return a.Timestamp.QuadPart < b.Timestamp.QuadPart;
+                });
+
+            newPidImages.clear();
+            for (auto& e : batch) {
+                // Check for unbacked private-memory stack frames on high-signal syscalls
+                if (e.StackDepth > 0 && e.ProcessId > 4) {
+                    UCHAR sd = e.StackDepth > MAX_STACK_FRAMES ? MAX_STACK_FRAMES : e.StackDepth;
+                    for (UCHAR si = 0; si < sd; si++) {
+                        if (IsAddressUnbackedPrivate(e.ProcessId, e.StackFrames[si])) {
+                            e.EntryFlags |= ENTRY_FLAG_UNBACKED_CALLER;
+                            break;
+                        }
+                    }
+                }
+
+                uint64_t lid = nextLogicalId++;
+                g_BinWriter.Append(e, lid);
+
+                // Live streaming behavioral detections
+                g_Detector.ObserveLive(e);
+
+                // Deduplicate PID->Image locally before acquiring g_ProcImagesLock once per batch
+                if (e.ProcessId && e.ImageName[0] && seenLocalPids.insert(e.ProcessId).second) {
+                    newPidImages.emplace_back(e.ProcessId, ImageBytesToString(e.ImageName));
+                }
+                if (e.TargetProcessId && e.TargetImageName[0] && seenLocalPids.insert(e.TargetProcessId).second) {
+                    newPidImages.emplace_back(e.TargetProcessId, ImageBytesToString(e.TargetImageName));
+                }
+
+                // Dispatch async forensic dumps & process identity enrichment
+                ULONG rawSSN = e.SSN & ~SSN_ALL_FLAGS_MASK;
+                if (rawSSN == 0x888) {
+                    DWORD childPid = (DWORD)e.Param1;
+                    DWORD declPpid = (DWORD)e.Param2;
+                    DWORD realPpid = (DWORD)e.Param3;
+                    bool spoofed   = (e.EntryFlags & ENTRY_FLAG_PPID_SPOOFED) != 0;
+                    bool wow       = (e.EntryFlags & ENTRY_FLAG_WOW64) != 0;
+                    std::string childImg = ImageBytesToString(e.TargetImageName);
+                    std::string cmdline((const char*)e.DataPayload);
+                    g_ProcEnricher.RecordSpawnMetadata(childPid, declPpid, realPpid, spoofed, childImg, cmdline, wow);
+                    if (childPid > 4) {
+                        SubmitDumpRequest(DUMP_ENRICH_PID, childPid, 0, 0, e.Timestamp.QuadPart, 0, childImg);
+                    }
+                } else if (g_Map_NtWriteVM && rawSSN == g_Map_NtWriteVM &&
+                    e.TargetProcessId && e.TargetProcessId != e.ProcessId) {
+                    ULONG64 sz = e.Returns.NumberOfBytesWritten ? e.Returns.NumberOfBytesWritten : e.Param4;
+                    SubmitDumpRequest(DUMP_WRITEVM, e.TargetProcessId, e.Param2, sz, e.Timestamp.QuadPart, lid);
+                } else if (g_Map_NtProtectVM && rawSSN == g_Map_NtProtectVM &&
+                           (e.Param4 == 0x40 || e.Param4 == 0x20 || e.Param4 == 0x10)) {
+                    // RW->RX / RWX unpacker dump
+                    DWORD pid = e.TargetProcessId ? e.TargetProcessId : e.ProcessId;
+                    ULONG64 base = e.Returns.BaseAddress;
+                    ULONG64 sz   = e.Returns.RegionSize;
+                    if (base && sz > 0 && sz <= NANGA_DUMP_CAP) {
+                        SubmitDumpRequest(DUMP_UNPACKED, pid, base, sz, e.Timestamp.QuadPart, lid);
+                    }
+                } else if (rawSSN == SSN_FS_DELETE_SNAPSHOT || (e.EntryFlags & ENTRY_FLAG_DELETE_SNAPSHOT)) {
+                    if (e.DataPayload[0] != 0) {
+                        SubmitDumpRequest(DUMP_FILE_DELETE, e.ProcessId, 0, 0, e.Timestamp.QuadPart, lid,
+                                          std::string((const char*)e.DataPayload));
+                    }
+                }
+            }
+
+            if (!newPidImages.empty()) {
+                EnterCriticalSection(&g_ProcImagesLock);
+                for (const auto& kv : newPidImages) {
+                    if (g_procImages.find(kv.first) == g_procImages.end())
+                        g_procImages[kv.first] = kv.second;
+                }
+                LeaveCriticalSection(&g_ProcImagesLock);
+            }
+        }
+
+        if (maxLanePressure > PER_CPU_RING_SIZE * 3 / 4) continue;
+        else if (maxLanePressure > PER_CPU_RING_SIZE / 4) Sleep(0);
+        else Sleep(1);
     }
     return 0;
+}
+
+static ULONG ParseCategoryMask(const std::string& csv) {
+    ULONG mask = 0;
+    size_t pos = 0;
+    while (pos < csv.size()) {
+        size_t comma = csv.find(',', pos);
+        std::string tok = (comma == std::string::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+        for (char& c : tok) if (c >= 'a' && c <= 'z') c -= 32;
+        if (tok == "ALL")         mask = NANGA_CAT_ALL;
+        else if (tok == "KERNEL") mask |= NANGA_CAT_KERNEL;
+        else if (tok == "FILE")   mask |= NANGA_CAT_FILE;
+        else if (tok == "REG" || tok == "REGISTRY") mask |= NANGA_CAT_REGISTRY;
+        else if (tok == "NET" || tok == "NETWORK")  mask |= (NANGA_CAT_NETWORK_ALE | NANGA_CAT_NETWORK_TRANSPORT);
+        else if (tok == "NET_ALE") mask |= NANGA_CAT_NETWORK_ALE;
+        else if (tok == "NET_TRANSPORT") mask |= NANGA_CAT_NETWORK_TRANSPORT;
+        else if (tok == "NET_LOW") mask |= NANGA_CAT_NETWORK_LOW;
+        else if (tok == "PROC" || tok == "PROCESS") mask |= NANGA_CAT_PROCESS;
+        else if (tok == "THREAD") mask |= NANGA_CAT_THREAD;
+        else if (tok == "WIN32K") mask |= NANGA_CAT_WIN32K;
+        else if (tok == "DRIVER") mask |= NANGA_CAT_DRIVER;
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+    }
+    return mask ? mask : NANGA_CAT_DEFAULT;
 }
 
 static void PrintUsage() {
     printf("Usage:\n");
     printf("  reader.exe [options] <TARGET_PID>\n");
-    printf("      Attach to an already-running process and monitor it.\n");
     printf("  reader.exe [options] -s|--spawn <command> [target args...]\n");
-    printf("      Spawn the command (CREATE_SUSPENDED), register it with the\n");
-    printf("      kernel, then resume — captures every syscall from t=0.\n");
-    printf("      NOTE: -s is greedy. All flags MUST come BEFORE -s; anything\n");
-    printf("            after -s is forwarded to the spawned process.\n");
     printf("  reader.exe [options] --edr\n");
-    printf("      EDR mode: capture every PID system-wide (no target filter).\n");
-    printf("      Output goes to C:\\NangaData\\EDR-<TIMESTAMP>\\.\n");
-    printf("  -D, --driver <name.sys>\n");
-    printf("      Audit a loaded kernel driver by name (e.g. evil.sys): capture\n");
-    printf("      the IOCTLs / IRPs its devices receive and every kernel API /\n");
-    printf("      Zw* call it makes (\"DRIVER\" category in the JSONL). Can be used\n");
-    printf("      alone or combined with <TARGET_PID> / -s. Without -D, a run\n");
-    printf("      with a target auto-audits any driver the target loads.\n");
-    printf("  -v, --verbose      Enable verbose console output (event log, banners).\n");
-    printf("  -l, --low-layers   Enable IP Packet and MAC Ethernet monitoring\n");
-    printf("                     (high volume; disabled by default).\n");
-    printf("  -e, --etw-ti       Enable ETW Threat Intelligence provider\n");
-    printf("                     (requires SYSTEM; auto-elevates if not SYSTEM).\n");
-    printf("  -i, --user-injection\n");
-    printf("                     Inject sheldon_agent.dll into tracked PIDs as they\n");
-    printf("                     appear. Core system processes are denylisted to\n");
-    printf("                     avoid CRITICAL_PROCESS_DIED (e.g. csrss, lsass,\n");
-    printf("                     services, winlogon). DLL must be next to reader.exe.\n");
-    printf("Output is written to C:\\NangaData\\<PID>-<ProcessName>\\<PID>_<TIMESTAMP>.jsonl\n");
+    printf("  -D, --driver <name.sys>         Audit loaded kernel driver(s) (up to 8 concurrent)\n");
+    printf("  -i, --user-injection            Early-bird inject sheldon_agent.dll into tracked PIDs\n");
+    printf("  -e, --etw-ti                    Enable ETW Threat Intelligence (auto-elevates to SYSTEM)\n");
+    printf("  -l, --low-layers                Enable IP Packet and MAC Ethernet monitoring\n");
+    printf("  --targeted                      Filter untracked PIDs in kernel (lowest overhead)\n");
+    printf("  --categories <list>             Comma-separated: KERNEL,FILE,REG,NET,NET_ALE,PROC,THREAD,DRIVER\n");
+    printf("  --exclude-image <name>          Exclude noisy image in kernel (repeatable, e.g. MsMpEng.exe)\n");
+    printf("  --drop-noisy-queries            Drop NtQuery*/NtClose for untracked PIDs in kernel\n");
+    printf("  --stacks                        Capture user-mode call stacks on all kernel syscalls\n");
+    printf("  --max-disk-mb <N>               Rotating compressed .nbin disk budget in MB (default 512)\n");
+    printf("  --no-compress                   Disable LZ4 block compression for .nbin archive\n");
+    printf("  --no-pcap                       Disable PCAPNG export (capture.pcapng enabled by default)\n");
+    printf("  --no-analyze                    Skip automatic post-capture nanga_analyze.py report\n");
+    printf("  -v, --verbose                   Enable verbose console output\n");
+    printf("Output is written to C:\\NangaData\\<run>\\\n");
 }
 
 // Strip path-illegal characters from an image-name so it can be embedded in
@@ -3296,8 +3510,13 @@ int main(int argc, char* argv[]) {
     BOOL verboseMode = FALSE;
     BOOL lowLayers = FALSE;
     BOOL etwTiMode = FALSE;
-    BOOL etwTiSystem = FALSE;  // set by ElevateToSystem to prevent re-elevation
+    BOOL etwTiSystem = FALSE;
     BOOL spawnMode = FALSE;
+    BOOL targetedKernelFilter = FALSE;
+    BOOL dropNoisyQueries = FALSE;
+    BOOL captureStacksAll = FALSE;
+    ULONG categoryMask = NANGA_CAT_DEFAULT;
+    std::vector<std::string> excludedImages;
     ULONG targetPid = 0;
     std::string spawnCmdLine;
     std::string driverName;
@@ -3310,15 +3529,31 @@ int main(int argc, char* argv[]) {
         } else if (strcmp(argv[i], "-e") == 0 || strcmp(argv[i], "--etw-ti") == 0) {
             etwTiMode = TRUE;
         } else if (strcmp(argv[i], "--etw-ti-system") == 0) {
-            etwTiSystem = TRUE;  // marker: we're already running as SYSTEM
+            etwTiSystem = TRUE;
         } else if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--user-injection") == 0) {
             g_UserInjection = TRUE;
         } else if (strcmp(argv[i], "--edr") == 0 || strcmp(argv[i], "-E") == 0) {
             g_EdrMode = TRUE;
+        } else if (strcmp(argv[i], "--targeted") == 0) {
+            targetedKernelFilter = TRUE;
+        } else if (strcmp(argv[i], "--drop-noisy-queries") == 0) {
+            dropNoisyQueries = TRUE;
+        } else if (strcmp(argv[i], "--stacks") == 0) {
+            captureStacksAll = TRUE;
+        } else if (strcmp(argv[i], "--no-compress") == 0) {
+            g_CompressEnabled = FALSE;
+        } else if (strcmp(argv[i], "--no-pcap") == 0) {
+            g_PcapEnabled = FALSE;
+        } else if (strcmp(argv[i], "--no-analyze") == 0) {
+            g_AutoAnalyze = FALSE;
+        } else if (strcmp(argv[i], "--max-disk-mb") == 0 && i + 1 < argc) {
+            g_MaxDiskMb = (uint64_t)_strtoui64(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--categories") == 0 && i + 1 < argc) {
+            categoryMask = ParseCategoryMask(argv[++i]);
+        } else if (strcmp(argv[i], "--exclude-image") == 0 && i + 1 < argc) {
+            if (excludedImages.size() < MAX_EXCLUDED_IMAGES) excludedImages.push_back(argv[++i]);
+            else i++;
         } else if (strcmp(argv[i], "-D") == 0 || strcmp(argv[i], "--driver") == 0) {
-            // Audited driver: explicit by name (mode 1) or auto-discovered
-            // when combined with -s/<PID> (mode 2). Must be parsed before
-            // the greedy -s branch, which consumes all remaining args.
             if (i + 1 >= argc) {
                 printf("[!] --driver requires a driver name (e.g. evil.sys).\n");
                 return 1;
@@ -3326,19 +3561,16 @@ int main(int argc, char* argv[]) {
             driverName = argv[i + 1];
             i++;
         } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--spawn") == 0) {
-            // Everything after -s is the command line for the new process.
             spawnMode = TRUE;
             for (int j = i + 1; j < argc; j++) {
                 if (!spawnCmdLine.empty()) spawnCmdLine += ' ';
-                // Re-quote args containing spaces so the child sees them
-                // as a single argv element.
                 if (strchr(argv[j], ' ')) {
                     spawnCmdLine += '"'; spawnCmdLine += argv[j]; spawnCmdLine += '"';
                 } else {
                     spawnCmdLine += argv[j];
                 }
             }
-            break;  // consumed all remaining args
+            break;
         } else {
             targetPid = (ULONG)atoi(argv[i]);
         }
@@ -3361,6 +3593,9 @@ int main(int argc, char* argv[]) {
     SetConsoleCtrlHandler(CtrlHandler, TRUE);
     InitializeSSNMap();
     InitializeCriticalSection(&g_JsonLock);
+    InitializeCriticalSection(&g_TargetHandlesLock);
+    g_TargetHandlesLockInit = TRUE;
+    g_ProcEnricher.Init();
     InitializeCriticalSection(&g_DumpQueueLock);
     g_DumpLockInit = TRUE;
     g_DumpThreadRunning = TRUE;
@@ -3407,7 +3642,33 @@ int main(int argc, char* argv[]) {
 
     PSYSCALL_LOG_BUFFER buf = (PSYSCALL_LOG_BUFFER)MapViewOfFile(hSection, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0);
     if (!buf) { printf("[!] MapViewOfFile failed\n"); CloseHandle(hSection); return 1; }
+    if (buf->Magic != NANGA_SHARED_MAGIC || buf->Version != NANGA_SHARED_VERSION) {
+        printf("[!] Shared memory ABI mismatch (magic=0x%08lX ver=%lu, expected v%lu). Rebuild & reload drivers!\n",
+               (unsigned long)buf->Magic, (unsigned long)buf->Version, (unsigned long)NANGA_SHARED_VERSION);
+        UnmapViewOfFile(buf); CloseHandle(hSection); return 1;
+    }
     g_LogBuf = buf;
+
+    // Configure kernel-side filter policy before enabling capture
+    if (lowLayers) categoryMask |= NANGA_CAT_NETWORK_LOW;
+    buf->Policy.CategoryMask       = categoryMask;
+    buf->Policy.FilterMode         = (targetedKernelFilter && !g_EdrMode) ? NANGA_FILTER_TARGETED_ONLY : NANGA_FILTER_CAPTURE_ALL;
+    buf->Policy.DropNoisyQueries   = dropNoisyQueries ? 1 : 0;
+    buf->Policy.CaptureStackTraces = captureStacksAll ? 1 : 0;
+    buf->Policy.ExcludedImageCount = (LONG)excludedImages.size();
+    for (size_t ei = 0; ei < excludedImages.size() && ei < MAX_EXCLUDED_IMAGES; ei++) {
+        memset((void*)buf->Policy.ExcludedImages[ei], 0, MAX_IMAGE_NAME);
+        strncpy_s((char*)buf->Policy.ExcludedImages[ei], MAX_IMAGE_NAME, excludedImages[ei].c_str(), _TRUNCATE);
+    }
+
+    // Open kernel early-bird injection notification event (\BaseNamedObjects\NangaInjectEvent)
+    HANDLE hInjectEvent = NULL;
+    if (g_UserInjection) {
+        hInjectEvent = OpenEventW(SYNCHRONIZE, FALSE, L"Global\\NangaInjectEvent");
+        InterlockedExchange(&buf->EarlyInjectEnabled, 1);
+    } else {
+        InterlockedExchange(&buf->EarlyInjectEnabled, 0);
+    }
 
     if (g_UserInjection || g_EdrMode) {
         // EDR mode reuses the InjectorPid suppression to keep the reader's
@@ -3518,15 +3779,10 @@ int main(int argc, char* argv[]) {
         UnmapViewOfFile(buf); CloseHandle(hSection); return 1;
     }
 
-    // Binary intermediate file. fwrite of a fixed 854-byte struct into a
-    // 64 MB libc buffer is ~50 ns/entry — fast enough to keep up with
-    // capture-all kernel production rates (>1M events/sec observed). The JSON
-    // formatting that used to run here moved to stop-time, after we've
-    // snapshotted TrackedPids and can filter cheaply per-entry.
-    snprintf(rawFilename, sizeof(rawFilename), "%s.bin", filename);
-    g_RawBinFile = fopen(rawFilename, "wb");
-    if (!g_RawBinFile) {
-        printf("[!] Failed to create raw bin log file: %s\n", rawFilename);
+    // Open rotating LZ4-compressed binary archive, live detector, and PCAPNG writer.
+    snprintf(rawFilename, sizeof(rawFilename), "%s", filename);
+    if (!g_BinWriter.Open(rawFilename, g_MaxDiskMb, g_CompressEnabled != FALSE)) {
+        printf("[!] Failed to create compressed binary archive: %s\n", rawFilename);
         fclose(g_JsonFile); g_JsonFile = NULL;
         if (spawnMode) {
             TerminateProcess(pi.hProcess, 1);
@@ -3534,10 +3790,18 @@ int main(int argc, char* argv[]) {
         }
         UnmapViewOfFile(buf); CloseHandle(hSection); return 1;
     }
-    // 64 MB block-buffered I/O. With ~854 B records that's ~78k entries per
-    // libc flush — a clean Ctrl+C closes cleanly and flushes; a forcibly-
-    // killed reader can lose up to one buffer's worth of in-flight events.
-    setvbuf(g_RawBinFile, NULL, _IOFBF, 64 * 1024 * 1024);
+
+    g_Detector.Init(g_DumpDir + "\\alerts.jsonl");
+    g_Detector.SetSsnMap(
+        g_Map_NtAllocVM, g_Map_NtProtectVM, g_Map_NtWriteVM, g_Map_NtReadVM,
+        g_Map_NtOpenProcess, g_Map_NtCreateThreadEx, g_Map_NtQueueApc,
+        g_Map_NtSetCtx, g_Map_NtResume, g_Map_NtUnmapView,
+        g_Map_NtLoadDrv, g_Map_NtAdjustPrivToken, g_Map_NtImpersonateAnonToken,
+        g_Map_NtSetInfoToken, g_Map_NtSetInfoThread, g_Map_NtSetInfoProcess,
+        g_Map_NtOpenSection);
+    if (g_PcapEnabled) {
+        g_PcapWriter.Open(g_DumpDir + "\\capture.pcapng");
+    }
 
     // Wipe leftover state from any prior reader run before we register this
     // run's target. The driver is loaded once and stays resident across
@@ -3677,7 +3941,10 @@ int main(int argc, char* argv[]) {
     // Seed the process table with the root PID so the tree always anchors.
     // EDR mode has no single root — the table populates organically from the
     // first event per PID, so the seed call is a no-op there.
-    if (!g_EdrMode) UpsertProc(targetPid, nullptr, 0);
+    if (!g_EdrMode) {
+        UpsertProc(targetPid, nullptr, 0);
+        if (targetPid > 4) g_ProcEnricher.EnrichPidOnce(targetPid);
+    }
 
     if (spawnMode) {
         // Now safe to release the child — every syscall from here is logged.
@@ -3741,7 +4008,11 @@ int main(int argc, char* argv[]) {
             if (cnt > MAX_TRACKED_PIDS) cnt = MAX_TRACKED_PIDS;
             for (LONG i = 0; i < cnt; i++) {
                 ULONG p = buf->TrackedPids[i];
-                if (p > 4) g_TrackedEver.insert(p);
+                if (p > 4) {
+                    if (g_TrackedEver.insert(p).second) {
+                        SubmitDumpRequest(DUMP_ENRICH_PID, p, 0, 0, 0, 0);
+                    }
+                }
             }
         }
 
@@ -3780,7 +4051,7 @@ int main(int argc, char* argv[]) {
 
                 if (!imgReady) continue;  // retry next iteration
 
-                if (!IsSafeToInject(pid)) {
+                if (!IsSafeToInject(pid, procImage)) {
                     g_InjectedPids.insert(pid);
                     printf("[i] inject skip pid=%lu (%s) — denylist\n", (unsigned long)pid, procImage.c_str());
                     continue;
@@ -3831,11 +4102,13 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Drain / fwrite / per-entry harvest all happen on g_hDrainThread
-        // (DrainThread above). The main thread only does liveness probes
-        // and injection scheduling — sleep so we don't burn CPU spinning
-        // on TrackedPids snapshots.
-        Sleep(10);
+        // Early-bird wakeup: if kernel signals NangaInjectEvent on a new tracked PID,
+        // wake in <0.1 ms instead of waiting 10 ms!
+        if (hInjectEvent) {
+            WaitForSingleObject(hInjectEvent, 10);
+        } else {
+            Sleep(10);
+        }
     }
     // Clear capture FIRST so the kernel stops writing to the ring.
     // Any inflight hooks finish their current entry; we ignore those.
@@ -3906,123 +4179,87 @@ int main(int argc, char* argv[]) {
     if (g_Verbose) printf("[+] Tracked PIDs at stop: %zu (incl. %zu ever-tracked)\n",
                           trackedSnapshot.size(), g_TrackedEver.size());
 
-    // Close the binary intermediate (flushes the libc buffer to disk), then
-    // re-open it for reading and replay each 854-byte record through the
-    // standard ProcessEntry → JSON path. Filtering happens BEFORE the JSON
-    // formatting cost — we skip entries whose pid isn't in trackedSnapshot.
-    if (g_RawBinFile) { fclose(g_RawBinFile); g_RawBinFile = NULL; }
+    // Close rotating compressed .nbin archive, then replay every segment through ProcessEntry.
+    g_BinWriter.Close();
     {
-        FILE* binIn = fopen(rawFilename, "rb");
-        if (binIn) {
-            // Point ProcessEntry's JSON emitter at the final filtered file.
-            // (g_RawJsonFile was NULL during capture, so ProcessEntry's emit
-            // block was a no-op — now we light it up just for the replay.)
-            g_RawJsonFile = g_JsonFile;
+        g_RawJsonFile = g_JsonFile;
+        g_TargetChain.clear();
+        if (!g_EdrMode) g_TargetChain.insert(targetPid);
 
-            // Seed the target-chain set for the per-record "direct" flag.
-            // It grows as we walk ProcessCreate events whose parent is
-            // already in the chain (see the SSN==0x888 check inside the
-            // replay loop below). EDR mode has no single root — leave the
-            // set empty so the per-record "direct" flag is uniformly false.
-            g_TargetChain.clear();
-            if (!g_EdrMode) g_TargetChain.insert(targetPid);
+        unsigned __int64 totalEntries = 0, keptEntries = 0, incompleteEntries = 0;
 
-            unsigned __int64 totalEntries = 0, keptEntries = 0, incompleteEntries = 0;
-            unsigned __int64 binOffset = 0;
+        ULONG dedup_lastSsn = 0, dedup_lastPid = 0;
+        ULONG64 dedup_lastP1=0, dedup_lastP2=0, dedup_lastP3=0;
+        ULONG64 dedup_lastP4=0, dedup_lastP5=0;
+        LONGLONG dedup_lastTs = 0;
 
-            // WFP dedup state — moved here from the live drain loop.
-            // The .bin file preserves temporal order, so replay dedup is identical.
-            ULONG dedup_lastSsn = 0, dedup_lastPid = 0;
-            ULONG64 dedup_lastP1=0, dedup_lastP2=0, dedup_lastP3=0;
-            ULONG64 dedup_lastP4=0, dedup_lastP5=0;
-            LONGLONG dedup_lastTs = 0;
+        ReplayNangaSegments(g_BinWriter.Segments(), [&](SYSCALL_LOG_ENTRY& rec, uint64_t logicalId) {
+            totalEntries++;
 
-            SYSCALL_LOG_ENTRY rec;
-            while (fread(&rec, sizeof(rec), 1, binIn) == 1) {
-                totalEntries++;
-
-                // Inject async dump path if one was stashed by the worker thread
-                auto dumpIt = g_DumpPaths.find(binOffset);
-                if (dumpIt != g_DumpPaths.end() && !dumpIt->second.empty()) {
-                    strncpy_s((char*)rec.DataPayload, MAX_PAYLOAD,
-                              dumpIt->second.c_str(), _TRUNCATE);
-                }
-                binOffset += sizeof(rec);
-
-                // Skip incomplete entries (kernel was mid-write during capture)
-                if (rec.SSN == 0) { incompleteEntries++; continue; }
-
-                // Grow BOTH sets from ProcessCreate (SSN 0x888) events:
-                //   1. g_TargetChain — only when parent is in the target chain
-                //      (drives the per-record "direct" flag, narrow).
-                //   2. trackedSnapshot — when parent is in trackedSnapshot
-                //      (the kernel-derived filter set, wider). This makes the
-                //      filter robust against the kernel removing short-lived
-                //      PIDs from TrackedPids on exit faster than our drain
-                //      sweep into g_TrackedEver could see them.
-                // Both must run BEFORE the trackedSnapshot filter below so the
-                // create event itself + the child's later events all survive.
-                if (rec.SSN == 0x888) {
-                    DWORD parentPid = (DWORD)rec.Param2;
-                    DWORD childPid  = (DWORD)rec.Param1;
-                    if (g_TargetChain.count(parentPid)) g_TargetChain.insert(childPid);
-                    if (trackedSnapshot.count(parentPid)) trackedSnapshot.insert(childPid);
-                }
-
-                // Driver-audit events (0xD0x family + driver-origin-tagged
-                // Zw calls) are stamped with the System PID (4), which never
-                // enters trackedSnapshot (pid > 4) — exempt them from both
-                // the tracked filter and the PID validation, same as the
-                // WFP no-PID callouts above.
-                ULONG recRawSSN = rec.SSN & ~(SSN_FLAG_DIRECT_SYSCALL | SSN_FLAG_DRIVER_ORIGIN);
-                BOOL isDriverAuditEvent =
-                    (recRawSSN >= SSN_DRIVER_MIN && recRawSSN <= SSN_DRIVER_MAX)
-                    || ((rec.SSN & SSN_FLAG_DRIVER_ORIGIN) != 0);
-
-                // PID filtering. EDR mode bypasses the tracked-snapshot
-                // filter entirely — every PID's events flow through to JSONL.
-                if (!g_EdrMode && !trackedSnapshot.count(rec.ProcessId) && !isDriverAuditEvent) continue;
-
-                // PID/SSN validation (moved from live drain)
-                BOOL isWfpNoPid = (rec.SSN >= 0x4E09 && rec.SSN <= 0x4E0E);
-                BOOL isValidPid = (isWfpNoPid || isDriverAuditEvent)
-                    ? TRUE
-                    : (rec.ProcessId > 0 && rec.ProcessId < 0x00010000);
-                BOOL isValidSSN = (rec.SSN != 0xFFFFFFFF && rec.SSN != 0xCCCCCCCC);
-                if (!isValidPid || !isValidSSN) continue;
-
-                // WFP dedup (moved from live drain)
-                BOOL isDuplicate = FALSE;
-                if (rec.SSN >= 0x4E01 && rec.SSN <= 0x4E0E &&
-                    rec.SSN == dedup_lastSsn && rec.ProcessId == dedup_lastPid &&
-                    rec.Param1 == dedup_lastP1 && rec.Param2 == dedup_lastP2 &&
-                    rec.Param3 == dedup_lastP3 && rec.Param4 == dedup_lastP4 &&
-                    rec.Param5 == dedup_lastP5 &&
-                    rec.Timestamp.QuadPart == dedup_lastTs) {
-                    isDuplicate = TRUE;
-                }
-                if (isDuplicate) continue;
-                dedup_lastSsn = rec.SSN; dedup_lastPid = rec.ProcessId;
-                dedup_lastP1 = rec.Param1; dedup_lastP2 = rec.Param2;
-                dedup_lastP3 = rec.Param3; dedup_lastP4 = rec.Param4;
-                dedup_lastP5 = rec.Param5; dedup_lastTs = rec.Timestamp.QuadPart;
-
-                ProcessEntry(&rec);
-                keptEntries++;
+            auto dumpIt = g_DumpPaths.find(logicalId);
+            if (dumpIt != g_DumpPaths.end() && !dumpIt->second.empty()) {
+                strncpy_s((char*)rec.DataPayload, MAX_PAYLOAD, dumpIt->second.c_str(), _TRUNCATE);
             }
-            fclose(binIn);
-            g_RawJsonFile = NULL;
-            if (g_Verbose)
-                printf("[+] Replay: %I64u / %I64u entries kept (%I64u incomplete)\n",
-                       keptEntries, totalEntries, incompleteEntries);
-            else
-                printf("[+] Replay: %I64u / %I64u entries kept after TrackedPids filter\n",
-                       keptEntries, totalEntries);
-            // Binary file stays on disk for debugging; delete with -k flag later.
-        } else {
-            printf("[!] Could not open binary intermediate for replay: %s\n", rawFilename);
+
+            if (rec.SSN == 0) { incompleteEntries++; return; }
+
+            ULONG recRawSSN = rec.SSN & ~SSN_ALL_FLAGS_MASK;
+            if (recRawSSN == 0x888) {
+                DWORD parentPid = (DWORD)rec.Param2;
+                DWORD childPid  = (DWORD)rec.Param1;
+                if (g_TargetChain.count(parentPid)) g_TargetChain.insert(childPid);
+                if (trackedSnapshot.count(parentPid)) trackedSnapshot.insert(childPid);
+            }
+
+            BOOL isDriverAuditEvent =
+                (recRawSSN >= SSN_DRIVER_MIN && recRawSSN <= SSN_DRIVER_MAX)
+                || ((rec.SSN & SSN_FLAG_DRIVER_ORIGIN) != 0);
+
+            if (!g_EdrMode && !trackedSnapshot.count(rec.ProcessId) && !isDriverAuditEvent) return;
+
+            BOOL isWfpNoPid = (recRawSSN >= 0x4E09 && recRawSSN <= 0x4E0E);
+            BOOL isValidPid = (isWfpNoPid || isDriverAuditEvent)
+                ? TRUE
+                : (rec.ProcessId > 0 && rec.ProcessId < 0x00100000);
+            BOOL isValidSSN = (rec.SSN != 0xFFFFFFFF && rec.SSN != 0xCCCCCCCC);
+            if (!isValidPid || !isValidSSN) return;
+
+            if (recRawSSN >= 0x4E01 && recRawSSN <= 0x4E0E &&
+                recRawSSN == dedup_lastSsn && rec.ProcessId == dedup_lastPid &&
+                rec.Param1 == dedup_lastP1 && rec.Param2 == dedup_lastP2 &&
+                rec.Param3 == dedup_lastP3 && rec.Param4 == dedup_lastP4 &&
+                rec.Param5 == dedup_lastP5 &&
+                rec.Timestamp.QuadPart == dedup_lastTs) {
+                return;
+            }
+            dedup_lastSsn = recRawSSN; dedup_lastPid = rec.ProcessId;
+            dedup_lastP1 = rec.Param1; dedup_lastP2 = rec.Param2;
+            dedup_lastP3 = rec.Param3; dedup_lastP4 = rec.Param4;
+            dedup_lastP5 = rec.Param5; dedup_lastTs = rec.Timestamp.QuadPart;
+
+            ProcessEntry(&rec);
+            keptEntries++;
+        });
+        g_RawJsonFile = NULL;
+
+        double ratio = g_BinWriter.TotalDiskBytes() > 0
+            ? (double)g_BinWriter.TotalRawBytes() / (double)g_BinWriter.TotalDiskBytes() : 1.0;
+        printf("[+] Replay: %I64u / %I64u entries kept (archive: %.1f MB -> %.1f MB, %.1fx compression)\n",
+               keptEntries, totalEntries,
+               g_BinWriter.TotalRawBytes() / (1024.0 * 1024.0),
+               g_BinWriter.TotalDiskBytes() / (1024.0 * 1024.0),
+               ratio);
+    }
+
+    if (g_PcapEnabled) {
+        g_PcapWriter.Close();
+        if (g_PcapWriter.PacketCount() > 0) {
+            printf("[+] PCAPNG saved: %s (%I64u packets)\n",
+                   g_PcapWriter.Path().c_str(), (unsigned long long)g_PcapWriter.PacketCount());
         }
     }
+    g_Detector.PrintSummary();
+    g_Detector.Close();
 
     if (g_Verbose) printf("\n[+] Exiting...\n");
     if (g_EtwTiEnabled) StopEtwTiTrace();
@@ -4038,9 +4275,10 @@ int main(int argc, char* argv[]) {
         const char* eventNames[] = {
             "?", "DLL_LOAD", "PROC_SPAWN", "TLS_OUT_PLAIN", "TLS_IN_PLAIN",
             "AGENT_ONLINE", "TLS_HOST", "WINHTTP_OUT", "WINHTTP_IN",
-            "WININET_OUT", "WININET_IN", "SOCKET_OUT", "SOCKET_IN"
+            "WININET_OUT", "WININET_IN", "SOCKET_OUT", "SOCKET_IN",
+            "DNS_QUERY", "OPENSSL_OUT", "OPENSSL_IN"
         };
-        for (int i = 1; i <= 12; i++) {
+        for (int i = 1; i <= 15; i++) {
             if (s.frameCounts[i] > 0) {
                 printf("[agent]   %-14s: %lu\n", eventNames[i],
                        (unsigned long)s.frameCounts[i]);
@@ -4094,12 +4332,47 @@ int main(int argc, char* argv[]) {
     // leaves the kernel's bookkeeping inconsistent.  Tracked PIDs will be
     // pruned naturally as their processes exit.
     if (g_UserInjection && buf) InterlockedExchange((LONG*)&buf->InjectorPid, 0);
+    if (buf) InterlockedExchange(&buf->EarlyInjectEnabled, 0);
+    if (hInjectEvent) { CloseHandle(hInjectEvent); hInjectEvent = NULL; }
+    if (g_TargetHandlesLockInit) {
+        EnterCriticalSection(&g_TargetHandlesLock);
+        for (auto& kv : g_TargetHandles) { if (kv.second) CloseHandle(kv.second); }
+        g_TargetHandles.clear();
+        LeaveCriticalSection(&g_TargetHandlesLock);
+        DeleteCriticalSection(&g_TargetHandlesLock);
+        g_TargetHandlesLockInit = FALSE;
+    }
     UnmapViewOfFile(buf); CloseHandle(hSection);
+    g_ProcEnricher.ExportJson(g_DumpDir + "\\processes.json");
+    g_ProcEnricher.Close();
+
     if (g_JsonFile) { fclose(g_JsonFile); g_JsonFile = NULL; }
     if (spawnMode && pi.hProcess) { CloseHandle(pi.hProcess); pi.hProcess = NULL; }
     DeleteCriticalSection(&g_JsonLock);
 
     printf("[+] Log saved to: %s\n", filename);
-	printf("[+] Upload this jsonl file at https://nanga.psiberus.com for analysis\n");
+    if (g_AutoAnalyze) {
+        // Locate nanga_analyze.py next to reader.exe or in parent repo dirs.
+        char exePath[MAX_PATH] = { 0 };
+        GetModuleFileNameA(NULL, exePath, MAX_PATH);
+        std::string exeDir(exePath);
+        size_t sl = exeDir.find_last_of("\\/");
+        if (sl != std::string::npos) exeDir.resize(sl);
+        std::string candidates[] = {
+            exeDir + "\\nanga_analyze.py",
+            exeDir + "\\..\\..\\..\\nanga_analyze.py",
+            "nanga_analyze.py"
+        };
+        std::string scriptPath;
+        for (const auto& c : candidates) {
+            if (GetFileAttributesA(c.c_str()) != INVALID_FILE_ATTRIBUTES) { scriptPath = c; break; }
+        }
+        if (!scriptPath.empty()) {
+            std::string cmd = "python \"" + scriptPath + "\" \"" + g_DumpDir + "\"";
+            printf("[*] Running post-capture analyzer: %s\n", scriptPath.c_str());
+            system(cmd.c_str());
+        }
+    }
+    printf("[+] Upload this jsonl file at https://nanga.psiberus.com for analysis\n");
     return 0;
 }

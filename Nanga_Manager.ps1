@@ -1,8 +1,8 @@
-#Requires -RunAsAdministrator
+﻿#Requires -RunAsAdministrator
 
 param(
     [Parameter(Mandatory=$false, Position=0)]
-    [ValidateSet("Stop","Build","Sign","Install","Start","Uninstall","All","ConfigureSsns")]
+    [ValidateSet("Stop","Build","Sign","Install","Start","Uninstall","All","ConfigureSsns","ConfigureOffsets")]
     [string]$Command = "All"
 )
 
@@ -98,31 +98,50 @@ if ($Command -in @("Build", "All")) {
         }
     }
 
-    Write-Host "=== Building Drivers ===" -ForegroundColor Green
+    Write-Host "=== Building Drivers & Userland ===" -ForegroundColor Green
     if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
         Write-Host "[!] ERROR: cl.exe not found. You must run this script from the 'x64 Native Tools Command Prompt for VS'." -ForegroundColor Red
-        exit
+        exit 1
     }
+
+    # Auto-detect newest installed WDK version (prefers 10.0.26100.0+ when present)
+    $kitsRoot = "${env:ProgramFiles(x86)}\Windows Kits\10"
+    $wdkVer = Get-ChildItem "$kitsRoot\Include" -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path (Join-Path $_.FullName "km\ntifs.h") } |
+        Sort-Object Name -Descending |
+        Select-Object -First 1 -ExpandProperty Name
+    if (-not $wdkVer) {
+        Write-Host "[!] ERROR: No Windows Driver Kit (km\ntifs.h) found under $kitsRoot\Include" -ForegroundColor Red
+        exit 1
+    }
+    $kmInc  = "$kitsRoot\Include\$wdkVer\km"
+    $shInc  = "$kitsRoot\Include\$wdkVer\shared"
+    $kmLib  = "$kitsRoot\Lib\$wdkVer\km\x64"
+    Write-Host "[*] Using WDK $wdkVer" -ForegroundColor DarkGray
 
     # Build Core Driver
     Write-Host "[*] Compiling $CoreSys..." -ForegroundColor Cyan
-    # fwpkclnt.lib + netio.lib are needed by the WFP network-monitor callouts
-    # (FwpsCalloutRegister1, FwpmEngineOpen0, ...).
-    # /INTEGRITYCHECK sets IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY in the PE
-    # header. This is REQUIRED by PsSetCreateProcessNotifyRoutineEx (the Ex
-    # callback we use to capture child-process command lines at create time).
-    # Without it, the registration call returns STATUS_ACCESS_DENIED and
-    # SSN 0x888 events carry no DataPayload.
-    # /SECTION:.ntramp,RWE marks the driver-audit inline-hook trampoline pool
-    # (g_DaTrampPool in driver_audit.c) as executable — .data is NX on x64,
-    # so without this the phase-2 detour wrappers bugcheck on execute.
-    $coreBuildCmd = 'cl.exe /W4 /kernel /D"_AMD64_" /I"C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\km" /I"C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\shared" driver.c hde64.c /link /DLL /SUBSYSTEM:NATIVE /DRIVER /INTEGRITYCHECK /SECTION:.ntramp,RWE /ENTRY:"DriverEntry" /OUT:"driver.sys" /LIBPATH:"C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\km\x64" ntoskrnl.lib fwpkclnt.lib netio.lib ndis.lib'
-    Invoke-Expression $coreBuildCmd
+    & cl.exe /W4 /kernel /D"_AMD64_" /I"$kmInc" /I"$shInc" driver.c hde64.c `
+        /link /DLL /SUBSYSTEM:NATIVE /DRIVER /INTEGRITYCHECK /SECTION:.ntramp,RWE `
+        /ENTRY:"DriverEntry" /OUT:"driver.sys" /LIBPATH:"$kmLib" `
+        ntoskrnl.lib fwpkclnt.lib netio.lib ndis.lib
+    if ($LASTEXITCODE -ne 0) { Write-Host "[!] driver.sys build failed!" -ForegroundColor Red; exit 1 }
 
     # Build Minifilter (Links FltMgr.lib)
     Write-Host "[*] Compiling $MiniSys..." -ForegroundColor Cyan
-    $miniBuildCmd = 'cl.exe /W4 /kernel /D"_AMD64_" /I"C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\km" /I"C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\shared" minifilter.c /link /DLL /SUBSYSTEM:NATIVE /DRIVER /ENTRY:"DriverEntry" /OUT:"minifilter.sys" /LIBPATH:"C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\km\x64" ntoskrnl.lib FltMgr.lib'
-    Invoke-Expression $miniBuildCmd
+    & cl.exe /W4 /kernel /D"_AMD64_" /I"$kmInc" /I"$shInc" minifilter.c `
+        /link /DLL /SUBSYSTEM:NATIVE /DRIVER /ENTRY:"DriverEntry" /OUT:"minifilter.sys" `
+        /LIBPATH:"$kmLib" ntoskrnl.lib FltMgr.lib
+    if ($LASTEXITCODE -ne 0) { Write-Host "[!] minifilter.sys build failed!" -ForegroundColor Red; exit 1 }
+
+    # Build Userland Reader
+    Write-Host "[*] Compiling reader.exe..." -ForegroundColor Cyan
+    $readerOutDir = Join-Path $PWD "reader\x64\Release"
+    if (-not (Test-Path $readerOutDir)) { New-Item -ItemType Directory -Force -Path $readerOutDir | Out-Null }
+    & cl.exe /std:c++20 /O2 /EHsc /W3 /I"reader" "reader\reader.cpp" `
+        /link psapi.lib tdh.lib advapi32.lib bcrypt.lib wintrust.lib crypt32.lib /OUT:"$readerOutDir\reader.exe"
+    if ($LASTEXITCODE -ne 0) { Write-Host "[!] reader.exe build failed!" -ForegroundColor Red; exit 1 }
+    if (Test-Path "nanga_analyze.py") { Copy-Item -Force "nanga_analyze.py" (Join-Path $readerOutDir "nanga_analyze.py") }
 
     # Build sheldon_agent.dll (Rust) and stage it next to reader.exe
     Write-Host "[*] Compiling sheldon_agent.dll..." -ForegroundColor Cyan
@@ -347,6 +366,34 @@ public static class NangaSsn {
     }
     Write-Host "[+] Wrote $ok SSN override(s); $miss not found." -ForegroundColor Green
     Write-Host "[i] Reload the driver (Nanga_Manager.ps1 Stop; Start) to pick up the new SSNs." -ForegroundColor Cyan
+}
+
+# ===== ConfigureOffsets =====
+# Write OS build-specific kernel/PEB structure offsets to
+# HKLM\SYSTEM\CurrentControlSet\Services\Nanga_Core\Parameters\Offsets
+# so the driver stays accurate across Windows builds without recompiling.
+if ($Command -eq "ConfigureOffsets") {
+    Write-Host "=== Configuring OS structure offsets ===" -ForegroundColor Green
+    $build = [System.Environment]::OSVersion.Version.Build
+    $trapOff = if ($build -ge 18362) { 0x90 } else { 0x80 }
+    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$CoreSvc\Parameters\Offsets"
+    if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }
+    $offsets = @{
+        KthreadTrapFrame = $trapOff
+        PebLdr           = 0x18
+        LdrInMemOrder    = 0x20
+        LdrInMemField    = 0x10
+        LdrDllBase       = 0x30
+        LdrSize          = 0x40
+        LdrBaseName      = 0x58
+        KldrDllBase      = 0x30
+        KldrSize         = 0x40
+    }
+    foreach ($kv in $offsets.GetEnumerator()) {
+        Set-ItemProperty -Path $regPath -Name $kv.Key -Value $kv.Value -Type DWord
+        Write-Host ("    {0,-20} -> 0x{1:X2}" -f $kv.Key, $kv.Value) -ForegroundColor DarkGray
+    }
+    Write-Host "[+] Configured offsets for Windows build $build." -ForegroundColor Green
 }
 
 # 5. START

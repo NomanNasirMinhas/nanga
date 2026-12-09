@@ -4,74 +4,202 @@
 
 #pragma prefast(disable:__WARNING_ENCODE_MEMBER_FUNCTION_POINTER, "Not valid for kernel mode drivers")
 
-PFLT_FILTER g_FilterHandle = NULL;
-PVOID g_RingBuffer = NULL;
-HANDLE g_hSection = NULL;
+#define NANGA_MF_TAG 'fMgN'
 
-// Undocumented but exported since Vista. 15-byte short image name.
+PFLT_FILTER g_FilterHandle = NULL;
+PVOID       g_RingBuffer   = NULL;
+HANDLE      g_hSection     = NULL;
+
 extern PCHAR  PsGetProcessImageFileName(PEPROCESS Process);
-// Exported since Vista. Returns the parent (creator) PID as a HANDLE.
 extern HANDLE PsGetProcessInheritedFromUniqueProcessId(PEPROCESS Process);
 
-// Resolve {image, ppid} for a PID via EPROCESS lookup. The core driver
-// owns its own PID cache populated from ProcessNotify; the minifilter
-// is a separate kernel module so it just does a one-shot lookup per
-// event — cheap enough at file-IO frequency. Without this, FILE_SYSTEM
-// records would carry ppid=0 and parent_image="" because the minifilter
-// has no shared access to the core driver's cache.
+// ===================================================================
+// Stream Context: caches normalized file name once per file stream
+// (populated in PostCreate) so PreRead/PreWrite/PreSetInfo/etc. avoid
+// repeated expensive FltGetFileNameInformation calls in NTFS.
+// ===================================================================
+typedef struct _NANGA_STREAM_CONTEXT {
+    USHORT NameLen;
+    UCHAR  Name[MAX_PAYLOAD];
+} NANGA_STREAM_CONTEXT, *PNANGA_STREAM_CONTEXT;
+
+// ===================================================================
+// IRQL-Safe Sharded PID Cache (EX_SPIN_LOCK)
+// ===================================================================
+#define MF_PID_CACHE_BUCKETS 1024
+typedef struct _MF_PID_ENTRY {
+    ULONG   Pid;
+    ULONG   Ppid;
+    UCHAR   Image[MAX_IMAGE_NAME];
+    BOOLEAN Valid;
+} MF_PID_ENTRY;
+
+static MF_PID_ENTRY g_MfPidCache[MF_PID_CACHE_BUCKETS];
+static EX_SPIN_LOCK g_MfPidLock = 0;
+
+static __forceinline ULONG MfPidHash(ULONG pid) {
+    return ((pid >> 2) * 2654435761u) & (MF_PID_CACHE_BUCKETS - 1);
+}
+
 static VOID MfResolvePidInfo(ULONG pid, PULONG outPpid, PUCHAR outImage16) {
     if (outPpid)    *outPpid = 0;
     if (outImage16) RtlZeroMemory(outImage16, MAX_IMAGE_NAME);
     if (pid == 0) return;
+
+    ULONG slot = MfPidHash(pid);
+    KIRQL irql = ExAcquireSpinLockShared(&g_MfPidLock);
+    if (g_MfPidCache[slot].Valid && g_MfPidCache[slot].Pid == pid) {
+        if (outPpid) *outPpid = g_MfPidCache[slot].Ppid;
+        if (outImage16) RtlCopyMemory(outImage16, g_MfPidCache[slot].Image, MAX_IMAGE_NAME);
+        ExReleaseSpinLockShared(&g_MfPidLock, irql);
+        return;
+    }
+    ExReleaseSpinLockShared(&g_MfPidLock, irql);
+
+    // PsLookupProcessByProcessId requires IRQL <= APC_LEVEL.
+    if (KeGetCurrentIrql() > APC_LEVEL) return;
+
     PEPROCESS ep = NULL;
     if (NT_SUCCESS(PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, &ep))) {
+        UCHAR localImg[MAX_IMAGE_NAME] = { 0 };
         PCHAR img = PsGetProcessImageFileName(ep);
-        if (img && outImage16) RtlCopyMemory(outImage16, img, MAX_IMAGE_NAME - 1);
-        if (outPpid)
-            *outPpid = (ULONG)(ULONG_PTR)PsGetProcessInheritedFromUniqueProcessId(ep);
+        if (img) RtlCopyMemory(localImg, img, MAX_IMAGE_NAME - 1);
+        ULONG localPpid = (ULONG)(ULONG_PTR)PsGetProcessInheritedFromUniqueProcessId(ep);
         ObDereferenceObject(ep);
+
+        if (outPpid) *outPpid = localPpid;
+        if (outImage16) RtlCopyMemory(outImage16, localImg, MAX_IMAGE_NAME);
+
+        irql = ExAcquireSpinLockExclusive(&g_MfPidLock);
+        g_MfPidCache[slot].Pid   = pid;
+        g_MfPidCache[slot].Ppid  = localPpid;
+        RtlCopyMemory(g_MfPidCache[slot].Image, localImg, MAX_IMAGE_NAME);
+        g_MfPidCache[slot].Valid = TRUE;
+        ExReleaseSpinLockExclusive(&g_MfPidLock, irql);
     }
 }
 
-// Forward declaration for the unload routine to prevent zombie drivers
-NTSTATUS FilterUnload(FLT_FILTER_UNLOAD_FLAGS Flags);
+// ===================================================================
+// Policy & PID Filtering Helpers
+// ===================================================================
+static BOOLEAN MfStrEqualsCI(const UCHAR* a, const UCHAR* b) {
+    for (ULONG i = 0; i < MAX_IMAGE_NAME; i++) {
+        CHAR ca = (CHAR)a[i], cb = (CHAR)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (CHAR)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (CHAR)(cb + 32);
+        if (ca != cb) return FALSE;
+        if (ca == 0) return TRUE;
+    }
+    return TRUE;
+}
 
-// ===================================================================
-// Helpers
-// ===================================================================
-BOOLEAN IsTrackedPid(ULONG Pid) {
-    if (!g_RingBuffer) {
-        DbgPrint("[Minifilter] IsTrackedPid: g_RingBuffer is NULL!\n");
-        return FALSE;
+static BOOLEAN MfIsTrackedPid(PSYSCALL_LOG_BUFFER logBuf, ULONG pid) {
+    if (!logBuf || pid <= 4) return FALSE;
+    LONG cnt = logBuf->PidCount;
+    if (cnt > MAX_TRACKED_PIDS) cnt = MAX_TRACKED_PIDS;
+    for (LONG i = 0; i < cnt; i++) {
+        if (logBuf->TrackedPids[i] == pid) return TRUE;
     }
-    if (Pid == 0) {
-        DbgPrint("[Minifilter] IsTrackedPid: PID 0 ignored\n");
-        return FALSE;
-    }
-    if (Pid == 4) {
-        DbgPrint("[Minifilter] IsTrackedPid: System PID 4 ignored\n");
-        return FALSE; // Ignore System (PID 4)
-    }
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-    DbgPrint("[Minifilter] IsTrackedPid: checking PID %lu, PidCount=%lu\n", Pid, logBuf->PidCount);
-    for (LONG i = 0; i < logBuf->PidCount && i < MAX_TRACKED_PIDS; i++) {
-        if (logBuf->TrackedPids[i] == Pid) {
-            DbgPrint("[Minifilter] IsTrackedPid: PID %lu FOUND at index %lu\n", Pid, i);
-            return TRUE;
-        }
-    }
-    DbgPrint("[Minifilter] IsTrackedPid: PID %lu NOT found in tracked PIDs\n", Pid);
     return FALSE;
 }
 
-VOID GetFileNameSafe(PFLT_CALLBACK_DATA Data, PUCHAR Dest) {
+static BOOLEAN MfIsExcludedImage(PSYSCALL_LOG_BUFFER logBuf, const UCHAR* image16) {
+    if (!logBuf || !image16 || !image16[0]) return FALSE;
+    LONG cnt = logBuf->Policy.ExcludedImageCount;
+    if (cnt <= 0) return FALSE;
+    if (cnt > MAX_EXCLUDED_IMAGES) cnt = MAX_EXCLUDED_IMAGES;
+    for (LONG i = 0; i < cnt; i++) {
+        if (logBuf->Policy.ExcludedImages[i][0] &&
+            MfStrEqualsCI(image16, logBuf->Policy.ExcludedImages[i])) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN MfShouldLog(PSYSCALL_LOG_BUFFER logBuf, ULONG callerPid,
+                           PULONG outPpid, PUCHAR outImage16) {
+    if (!logBuf || !logBuf->CaptureEnabled) return FALSE;
+    if (!(logBuf->Policy.CategoryMask & NANGA_CAT_FILE)) return FALSE;
+    ULONG inj = logBuf->InjectorPid;
+    if (inj && callerPid == inj) return FALSE;
+    if (logBuf->Policy.FilterMode == NANGA_FILTER_TARGETED_ONLY) {
+        if (!MfIsTrackedPid(logBuf, callerPid)) return FALSE;
+    }
+    MfResolvePidInfo(callerPid, outPpid, outImage16);
+    if (MfIsExcludedImage(logBuf, outImage16)) return FALSE;
+    return TRUE;
+}
+
+// ===================================================================
+// Per-CPU Lock-Free Ring Claim & Atomic Sequence Commit
+// ===================================================================
+static PSYSCALL_LOG_ENTRY MfClaimEntry(PSYSCALL_LOG_BUFFER logBuf, ULONG callerPid,
+                                       ULONG ppid, const UCHAR* image16,
+                                       PULONG outSeq) {
+    ULONG cpu = KeGetCurrentProcessorNumberEx(NULL) & (RING_CPU_LANES - 1);
+    PCPU_RING_BUFFER lane = &logBuf->Lanes[cpu];
+    LONG rawIdx = InterlockedIncrement(&lane->WriteIndex) - 1;
+    ULONG slot = (ULONG)rawIdx & (PER_CPU_RING_SIZE - 1);
+    PSYSCALL_LOG_ENTRY e = &lane->Entries[slot];
+
+    // Invalidate sequence first so reader knows slot is mid-write.
+    e->Sequence = 0;
+    MemoryBarrier();
+
+    LARGE_INTEGER ts;
+    KeQuerySystemTimePrecise(&ts);
+    e->Timestamp       = ts;
+    e->ProcessId       = callerPid;
+    e->ParentProcessId = ppid;
+    e->ThreadId        = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
+    e->TargetProcessId = 0;
+    e->SSN             = 0;
+    RtlCopyMemory(e->ImageName, image16, MAX_IMAGE_NAME);
+    RtlZeroMemory(e->TargetImageName, MAX_IMAGE_NAME);
+    e->Param1 = e->Param2 = e->Param3 = e->Param4 = 0;
+    e->Param5 = e->Param6 = e->Param7 = e->Param8 = 0;
+    e->UserRip        = 0;
+    e->StackDepth     = 0;
+    e->EntryFlags     = 0;
+    e->WrittenDataLen = 0;
+    e->DataPayload[0] = 0;
+    RtlZeroMemory(&e->Returns, sizeof(SYSCALL_RETURNS));
+
+    *outSeq = (ULONG)rawIdx + 1;
+    return e;
+}
+
+static __forceinline VOID MfCommitEntry(PSYSCALL_LOG_ENTRY e, ULONG ssn, ULONG seq) {
+    e->SSN = ssn;
+    MemoryBarrier();
+    e->Sequence = seq;
+}
+
+// ===================================================================
+// File Name Resolution (Stream Context fast-path + fallback)
+// ===================================================================
+static VOID QueryFileNameFallback(PFLT_CALLBACK_DATA Data, PUCHAR Dest) {
+    Dest[0] = 0;
+    if (KeGetCurrentIrql() > APC_LEVEL) {
+        RtlCopyMemory(Dest, "<HighIRQL>", 11);
+        return;
+    }
     PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
-    NTSTATUS status = FltGetFileNameInformation(Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo);
-    if (NT_SUCCESS(status)) {
+    NTSTATUS status = FltGetFileNameInformation(
+        Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo);
+    if (!NT_SUCCESS(status)) {
+        status = FltGetFileNameInformation(
+            Data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo);
+    }
+    if (NT_SUCCESS(status) && nameInfo) {
         FltParseFileNameInformation(nameInfo);
         ULONG len = nameInfo->Name.Length / sizeof(WCHAR);
         if (len > MAX_PAYLOAD - 1) len = MAX_PAYLOAD - 1;
-        for (ULONG i = 0; i < len; i++) Dest[i] = (UCHAR)nameInfo->Name.Buffer[i];
+        for (ULONG i = 0; i < len; i++) {
+            WCHAR w = nameInfo->Name.Buffer[i];
+            Dest[i] = (w < 0x80) ? (UCHAR)w : '?';
+        }
         Dest[len] = '\0';
         FltReleaseFileNameInformation(nameInfo);
     } else {
@@ -79,287 +207,430 @@ VOID GetFileNameSafe(PFLT_CALLBACK_DATA Data, PUCHAR Dest) {
     }
 }
 
+static VOID GetFileNameCached(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PUCHAR Dest) {
+    if (FltObjects && FltObjects->FileObject && KeGetCurrentIrql() <= APC_LEVEL) {
+        PNANGA_STREAM_CONTEXT ctx = NULL;
+        if (NT_SUCCESS(FltGetStreamContext(FltObjects->Instance, FltObjects->FileObject, (PFLT_CONTEXT*)&ctx)) && ctx) {
+            if (ctx->NameLen > 0) {
+                USHORT copyLen = ctx->NameLen;
+                if (copyLen > MAX_PAYLOAD - 1) copyLen = MAX_PAYLOAD - 1;
+                RtlCopyMemory(Dest, ctx->Name, copyLen);
+                Dest[copyLen] = '\0';
+                FltReleaseContext(ctx);
+                return;
+            }
+            FltReleaseContext(ctx);
+        }
+    }
+    QueryFileNameFallback(Data, Dest);
+}
+
+static VOID CacheStreamFileName(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, const UCHAR* name) {
+    if (!FltObjects || !FltObjects->FileObject || !name || !name[0]) return;
+    if (KeGetCurrentIrql() > APC_LEVEL) return;
+    if (FltObjects->FileObject->Flags & FO_STREAM_FILE) return;
+
+    PNANGA_STREAM_CONTEXT ctx = NULL;
+    NTSTATUS st = FltAllocateContext(
+        g_FilterHandle, FLT_STREAM_CONTEXT, sizeof(NANGA_STREAM_CONTEXT),
+        NonPagedPoolNx, (PFLT_CONTEXT*)&ctx);
+    if (!NT_SUCCESS(st) || !ctx) return;
+
+    ULONG len = 0;
+    while (len < MAX_PAYLOAD - 1 && name[len]) { ctx->Name[len] = name[len]; len++; }
+    ctx->Name[len] = '\0';
+    ctx->NameLen = (USHORT)len;
+
+    PNANGA_STREAM_CONTEXT oldCtx = NULL;
+    FltSetStreamContext(FltObjects->Instance, FltObjects->FileObject,
+                        FLT_SET_CONTEXT_REPLACE_IF_EXISTS, ctx, (PFLT_CONTEXT*)&oldCtx);
+    if (oldCtx) FltReleaseContext(oldCtx);
+    FltReleaseContext(ctx);
+    UNREFERENCED_PARAMETER(Data);
+}
+
 // ===================================================================
 // File System Callbacks
 // ===================================================================
-// Pre-op stamps PID/TID/Image. Index is exposed to the post-op via the
-// completion context so that IoStatus.Status can be back-filled into
-// ReturnValue once the IRP completes.
-#define LOG_FILE_START(EventId) \
-    ULONG callerPid = FltGetRequestorProcessId(Data); \
-    if (!g_RingBuffer || !((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) return FLT_PREOP_SUCCESS_NO_CALLBACK; \
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer; \
-    LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1; \
-    index &= (RING_BUFFER_SIZE - 1); \
-    RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY)); \
-    KeQueryTickCount(&logBuf->Entries[index].Timestamp); \
-    logBuf->Entries[index].ProcessId = callerPid; \
-    logBuf->Entries[index].ThreadId = (ULONG)(ULONG_PTR)PsGetCurrentThreadId(); \
-    MfResolvePidInfo(callerPid, \
-        &logBuf->Entries[index].ParentProcessId, \
-        logBuf->Entries[index].ImageName);
 
-#define LOG_FILE_END(EventId) \
-    MemoryBarrier(); \
-    logBuf->Entries[index].SSN = EventId;
+// PreCreate: detect delete-on-close / supersede / overwrite to trigger
+// forensic pre-overwrite snapshot, and request PostCreate to capture the
+// final IoStatus and populate the stream name context.
+FLT_PREOP_CALLBACK_STATUS PreCreate(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
+    UNREFERENCED_PARAMETER(FltObjects);
+    UNREFERENCED_PARAMETER(CompletionContext);
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    if (!logBuf || !logBuf->CaptureEnabled) return FLT_PREOP_SUCCESS_NO_CALLBACK;
 
-// Encode the slot index in the completion context so the post-op can
-// locate the entry without an allocation. Cast through ULONG_PTR.
-#define REQUEST_POSTOP() \
-    *CompletionContext = (PVOID)(ULONG_PTR)index; \
-    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+    ULONG callerPid = FltGetRequestorProcessId(Data);
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME];
+    if (!MfShouldLog(logBuf, callerPid, &ppid, img)) return FLT_PREOP_SUCCESS_NO_CALLBACK;
 
-// Shared post-op: write IoStatus.Status back into the ring entry.
-FLT_POSTOP_CALLBACK_STATUS PostFile(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID CompletionContext, FLT_POST_OPERATION_FLAGS Flags) {
-    UNREFERENCED_PARAMETER(FltObjects); UNREFERENCED_PARAMETER(Flags);
-    if (g_RingBuffer && CompletionContext) {
-        LONG index = (LONG)(LONG_PTR)CompletionContext;
-        if (index >= 0 && index < RING_BUFFER_SIZE) {
-            PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-            // Best-effort: if the slot was reused since pre-op, this writes
-            // to a different record. Acceptable trade-off vs. allocation.
-            logBuf->Entries[index].Returns.ResultStatus = (ULONG64)Data->IoStatus.Status;
-            logBuf->Entries[index].Returns.ReturnLength = (ULONG64)Data->IoStatus.Information;
-        }
+    ULONG opts = Data->Iopb->Parameters.Create.Options;
+    ULONG createOpts = opts & 0x00FFFFFF;
+    ULONG disp = (opts >> 24) & 0xFF;
+
+    // Emit pre-overwrite / delete-on-close snapshot trigger before the FS truncates the file.
+    if ((createOpts & FILE_DELETE_ON_CLOSE) || disp == FILE_SUPERSEDE ||
+        disp == FILE_OVERWRITE || disp == FILE_OVERWRITE_IF) {
+        ULONG seq = 0;
+        PSYSCALL_LOG_ENTRY e = MfClaimEntry(logBuf, callerPid, ppid, img, &seq);
+        e->Param1 = (ULONG64)disp;
+        e->Param2 = (ULONG64)createOpts;
+        e->EntryFlags |= ENTRY_FLAG_DELETE_SNAPSHOT;
+        QueryFileNameFallback(Data, e->DataPayload);
+        MfCommitEntry(e, SSN_FS_DELETE_SNAPSHOT, seq);
     }
+
+    return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+}
+
+// PostCreate: runs at PASSIVE_LEVEL; caches normalized stream name and emits
+// the complete NtCreateFile record with final IoStatus.Status & Information.
+FLT_POSTOP_CALLBACK_STATUS PostCreate(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID CompletionContext, FLT_POST_OPERATION_FLAGS Flags) {
+    UNREFERENCED_PARAMETER(CompletionContext);
+    if (Flags & FLTFL_POST_OPERATION_DRAINING) return FLT_POSTOP_FINISHED_PROCESSING;
+
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    if (!logBuf || !logBuf->CaptureEnabled) return FLT_POSTOP_FINISHED_PROCESSING;
+
+    ULONG callerPid = FltGetRequestorProcessId(Data);
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME];
+    if (!MfShouldLog(logBuf, callerPid, &ppid, img)) return FLT_POSTOP_FINISHED_PROCESSING;
+
+    UCHAR pathBuf[MAX_PAYLOAD];
+    QueryFileNameFallback(Data, pathBuf);
+    if (NT_SUCCESS(Data->IoStatus.Status) && Data->IoStatus.Status != STATUS_REPARSE) {
+        CacheStreamFileName(Data, FltObjects, pathBuf);
+    }
+
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY e = MfClaimEntry(logBuf, callerPid, ppid, img, &seq);
+    ACCESS_MASK desired = Data->Iopb->Parameters.Create.SecurityContext
+        ? Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess : 0;
+    ULONG opts = Data->Iopb->Parameters.Create.Options;
+    e->Param1 = (ULONG64)desired;
+    e->Param2 = (ULONG64)(opts & 0x00FFFFFF);
+    e->Param3 = (ULONG64)((opts >> 24) & 0xFF);
+    e->Param4 = (ULONG64)Data->Iopb->Parameters.Create.FileAttributes;
+    e->Param5 = (ULONG64)Data->Iopb->Parameters.Create.ShareAccess;
+    e->Param6 = (ULONG64)Data->Iopb->Parameters.Create.AllocationSize.QuadPart;
+    e->Param7 = (ULONG64)Data->Iopb->Parameters.Create.EaLength;
+    e->Param8 = (ULONG64)Data->Iopb->Parameters.Create.EaBuffer;
+    e->Returns.ResultStatus = (ULONG64)Data->IoStatus.Status;
+    e->Returns.ReturnLength = (ULONG64)Data->IoStatus.Information;
+    RtlCopyMemory(e->DataPayload, pathBuf, MAX_PAYLOAD);
+    MfCommitEntry(e, 0xF01, seq);
+
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
 
-// IRP_MJ_CREATE — surface SecurityContext + Create flags + AllocationSize.
-// Maps roughly onto NtCreateFile(
-//     PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK,
-//     PLARGE_INTEGER AllocationSize, ULONG FileAttributes, ULONG ShareAccess,
-//     ULONG CreateDisposition, ULONG CreateOptions, PVOID EaBuffer, ULONG EaLength).
-FLT_PREOP_CALLBACK_STATUS PreCreate(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
-    UNREFERENCED_PARAMETER(FltObjects);
-    LOG_FILE_START(0xF01)
-    ACCESS_MASK desired = Data->Iopb->Parameters.Create.SecurityContext->DesiredAccess;
-    ULONG opts          = Data->Iopb->Parameters.Create.Options;
-    logBuf->Entries[index].Param1 = (ULONG64)desired;
-    logBuf->Entries[index].Param2 = (ULONG64)(opts & 0x00FFFFFF);  // CreateOptions
-    logBuf->Entries[index].Param3 = (ULONG64)((opts >> 24) & 0xFF); // CreateDisposition
-    logBuf->Entries[index].Param4 = (ULONG64)Data->Iopb->Parameters.Create.FileAttributes;
-    logBuf->Entries[index].Param5 = (ULONG64)Data->Iopb->Parameters.Create.ShareAccess;
-    logBuf->Entries[index].Param6 = (ULONG64)Data->Iopb->Parameters.Create.AllocationSize.QuadPart;
-    logBuf->Entries[index].Param7 = (ULONG64)Data->Iopb->Parameters.Create.EaLength;
-    logBuf->Entries[index].Param8 = (ULONG64)Data->Iopb->Parameters.Create.EaBuffer;
-    GetFileNameSafe(Data, logBuf->Entries[index].DataPayload);
-    LOG_FILE_END(0xF01)
-    REQUEST_POSTOP()
-}
-
-// IRP_MJ_WRITE — NtWriteFile(HANDLE, HANDLE Event, PIO_APC_ROUTINE, PVOID,
-//                            PIO_STATUS_BLOCK, PVOID Buffer, ULONG Length,
-//                            PLARGE_INTEGER ByteOffset, PULONG Key)
 FLT_PREOP_CALLBACK_STATUS PreWrite(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
-    UNREFERENCED_PARAMETER(FltObjects);
-    LOG_FILE_START(0xF02)
-    logBuf->Entries[index].Param1 = (ULONG64)Data->Iopb->Parameters.Write.Length;
-    logBuf->Entries[index].Param2 = (ULONG64)Data->Iopb->Parameters.Write.ByteOffset.QuadPart;
-    logBuf->Entries[index].Param3 = (ULONG64)Data->Iopb->Parameters.Write.Key;
-    logBuf->Entries[index].Param4 = (ULONG64)Data->Iopb->Parameters.Write.WriteBuffer;
-    logBuf->Entries[index].Param5 = (ULONG64)Data->Iopb->Parameters.Write.MdlAddress;
-    GetFileNameSafe(Data, logBuf->Entries[index].DataPayload);
-    // Capture preview of file write data.
-    {
-        ULONG writeLen = Data->Iopb->Parameters.Write.Length;
-        ULONG copyLen = writeLen;
-        if (copyLen > MAX_WRITTEN_DATA) copyLen = MAX_WRITTEN_DATA;
-        logBuf->Entries[index].WrittenDataLen = 0;
+    UNREFERENCED_PARAMETER(CompletionContext);
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG callerPid = FltGetRequestorProcessId(Data);
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME];
+    if (!MfShouldLog(logBuf, callerPid, &ppid, img)) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY e = MfClaimEntry(logBuf, callerPid, ppid, img, &seq);
+    ULONG writeLen = Data->Iopb->Parameters.Write.Length;
+    e->Param1 = (ULONG64)writeLen;
+    e->Param2 = (ULONG64)Data->Iopb->Parameters.Write.ByteOffset.QuadPart;
+    e->Param3 = (ULONG64)Data->Iopb->Parameters.Write.Key;
+    e->Param4 = (ULONG64)Data->Iopb->Parameters.Write.WriteBuffer;
+    e->Param5 = (ULONG64)Data->Iopb->Parameters.Write.MdlAddress;
+    GetFileNameCached(Data, FltObjects, e->DataPayload);
+
+    ULONG copyLen = writeLen > MAX_WRITTEN_DATA ? MAX_WRITTEN_DATA : writeLen;
+    if (copyLen > 0) {
         __try {
             PVOID writeBuf = Data->Iopb->Parameters.Write.WriteBuffer;
-            if (writeBuf && copyLen > 0) {
-                RtlCopyMemory(logBuf->Entries[index].WrittenData, writeBuf, copyLen);
-                logBuf->Entries[index].WrittenDataLen = (USHORT)copyLen;
-            } else if (!writeBuf && Data->Iopb->Parameters.Write.MdlAddress) {
-                PMDL mdl = Data->Iopb->Parameters.Write.MdlAddress;
-                PUCHAR mdlBuf = (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority);
-                if (mdlBuf && copyLen > 0) {
-                    RtlCopyMemory(logBuf->Entries[index].WrittenData, mdlBuf, copyLen);
-                    logBuf->Entries[index].WrittenDataLen = (USHORT)copyLen;
+            PMDL  mdl      = Data->Iopb->Parameters.Write.MdlAddress;
+            if (mdl) {
+                PUCHAR mdlBuf = (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+                if (mdlBuf) {
+                    RtlCopyMemory(e->WrittenData, mdlBuf, copyLen);
+                    e->WrittenDataLen = (USHORT)copyLen;
                 }
+            } else if (writeBuf) {
+                if (Data->RequestorMode == UserMode) {
+                    ProbeForRead(writeBuf, copyLen, 1);
+                }
+                RtlCopyMemory(e->WrittenData, writeBuf, copyLen);
+                e->WrittenDataLen = (USHORT)copyLen;
             }
-        } __except(EXCEPTION_EXECUTE_HANDLER) {}
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            e->WrittenDataLen = 0;
+        }
     }
-    LOG_FILE_END(0xF02)
-    REQUEST_POSTOP()
+    MfCommitEntry(e, 0xF02, seq);
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
-// IRP_MJ_SET_INFORMATION — NtSetInformationFile(HANDLE, PIO_STATUS_BLOCK,
-//                                               PVOID FileInfo, ULONG Length,
-//                                               FILE_INFORMATION_CLASS Class)
 FLT_PREOP_CALLBACK_STATUS PreSetInfo(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
-    UNREFERENCED_PARAMETER(FltObjects);
-    LOG_FILE_START(0xF03)
-    logBuf->Entries[index].Param1 = (ULONG64)Data->Iopb->Parameters.SetFileInformation.FileInformationClass;
-    logBuf->Entries[index].Param2 = (ULONG64)Data->Iopb->Parameters.SetFileInformation.Length;
-    logBuf->Entries[index].Param3 = (ULONG64)Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
-    logBuf->Entries[index].Param4 = (ULONG64)Data->Iopb->Parameters.SetFileInformation.ParentOfTarget;
-    GetFileNameSafe(Data, logBuf->Entries[index].DataPayload);
-    LOG_FILE_END(0xF03)
-    REQUEST_POSTOP()
+    UNREFERENCED_PARAMETER(CompletionContext);
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG callerPid = FltGetRequestorProcessId(Data);
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME];
+    if (!MfShouldLog(logBuf, callerPid, &ppid, img)) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+    ULONG infoClass = (ULONG)Data->Iopb->Parameters.SetFileInformation.FileInformationClass;
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY e = MfClaimEntry(logBuf, callerPid, ppid, img, &seq);
+    e->Param1 = (ULONG64)infoClass;
+    e->Param2 = (ULONG64)Data->Iopb->Parameters.SetFileInformation.Length;
+    e->Param3 = (ULONG64)Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
+    e->Param4 = (ULONG64)Data->Iopb->Parameters.SetFileInformation.ParentOfTarget;
+    GetFileNameCached(Data, FltObjects, e->DataPayload);
+
+    // Flag FileDispositionInformation (13) or FileDispositionInformationEx (64) delete attempts
+    // so the reader can snapshot the file before deletion completes.
+    if (infoClass == FileDispositionInformation || infoClass == 64 /* FileDispositionInformationEx */) {
+        BOOLEAN isDelete = FALSE;
+        PVOID ibuf = Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
+        ULONG ilen = Data->Iopb->Parameters.SetFileInformation.Length;
+        if (ibuf && ilen >= 1) {
+            __try {
+                if (infoClass == FileDispositionInformation) {
+                    isDelete = (((PFILE_DISPOSITION_INFORMATION)ibuf)->DeleteFile != FALSE);
+                } else if (ilen >= sizeof(ULONG)) {
+                    isDelete = ((*(PULONG)ibuf & 0x1 /* FILE_DISPOSITION_DELETE */) != 0);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        if (isDelete) {
+            e->EntryFlags |= ENTRY_FLAG_DELETE_SNAPSHOT;
+        }
+    }
+    MfCommitEntry(e, 0xF03, seq);
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
-// IRP_MJ_DEVICE_CONTROL — NtDeviceIoControlFile(HANDLE, HANDLE Event,
-//                            PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK,
-//                            ULONG IoControlCode, PVOID InputBuffer,
-//                            ULONG InputLen, PVOID OutputBuffer, ULONG OutputLen)
 FLT_PREOP_CALLBACK_STATUS PreDeviceControl(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
-    UNREFERENCED_PARAMETER(FltObjects);
-    LOG_FILE_START(0xF04)
-    // FLT_PARAMETERS.DeviceIoControl is a union; only the .Common
-    // sub-struct (OutputBufferLength / InputBufferLength / IoControlCode)
-    // is portable across all four IOCTL methods. Type3InputBuffer lives
-    // under .Neither and is only valid for METHOD_NEITHER — the method is
-    // already encoded in IoControlCode's low two bits, so the reader
-    // decodes it from there.
-    logBuf->Entries[index].Param1 = (ULONG64)Data->Iopb->Parameters.DeviceIoControl.Common.IoControlCode;
-    logBuf->Entries[index].Param2 = (ULONG64)Data->Iopb->Parameters.DeviceIoControl.Common.InputBufferLength;
-    logBuf->Entries[index].Param3 = (ULONG64)Data->Iopb->Parameters.DeviceIoControl.Common.OutputBufferLength;
-    GetFileNameSafe(Data, logBuf->Entries[index].DataPayload);
-    LOG_FILE_END(0xF04)
-    REQUEST_POSTOP()
+    UNREFERENCED_PARAMETER(CompletionContext);
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG callerPid = FltGetRequestorProcessId(Data);
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME];
+    if (!MfShouldLog(logBuf, callerPid, &ppid, img)) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY e = MfClaimEntry(logBuf, callerPid, ppid, img, &seq);
+    e->Param1 = (ULONG64)Data->Iopb->Parameters.DeviceIoControl.Common.IoControlCode;
+    e->Param2 = (ULONG64)Data->Iopb->Parameters.DeviceIoControl.Common.InputBufferLength;
+    e->Param3 = (ULONG64)Data->Iopb->Parameters.DeviceIoControl.Common.OutputBufferLength;
+    GetFileNameCached(Data, FltObjects, e->DataPayload);
+    MfCommitEntry(e, 0xF04, seq);
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
-// IRP_MJ_READ — NtReadFile(HANDLE, HANDLE Event, PIO_APC_ROUTINE, PVOID,
-//                          PIO_STATUS_BLOCK, PVOID Buffer, ULONG Length,
-//                          PLARGE_INTEGER ByteOffset, PULONG Key)
-FLT_PREOP_CALLBACK_STATUS PreRead(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
-    UNREFERENCED_PARAMETER(FltObjects);
-    LOG_FILE_START(0xF06)
-    logBuf->Entries[index].Param1 = (ULONG64)Data->Iopb->Parameters.Read.Length;
-    logBuf->Entries[index].Param2 = (ULONG64)Data->Iopb->Parameters.Read.ByteOffset.QuadPart;
-    logBuf->Entries[index].Param3 = (ULONG64)Data->Iopb->Parameters.Read.Key;
-    logBuf->Entries[index].Param4 = (ULONG64)Data->Iopb->Parameters.Read.ReadBuffer;
-    logBuf->Entries[index].Param5 = (ULONG64)Data->Iopb->Parameters.Read.MdlAddress;
-    GetFileNameSafe(Data, logBuf->Entries[index].DataPayload);
-    LOG_FILE_END(0xF06)
-    REQUEST_POSTOP()
-}
-
-// IRP_MJ_CLEANUP — last close of a file handle (no Parameters specific to this).
-FLT_PREOP_CALLBACK_STATUS PreCleanup(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
-    UNREFERENCED_PARAMETER(FltObjects);
-    LOG_FILE_START(0xF07)
-    GetFileNameSafe(Data, logBuf->Entries[index].DataPayload);
-    LOG_FILE_END(0xF07)
-    REQUEST_POSTOP()
-}
-
-// IRP_MJ_FILE_SYSTEM_CONTROL — FSCTLs against the volume / file (rename, set
-// link, query allocation ranges, set sparse, defrag, etc.). Especially
-// useful: rename / hardlink / set-disposition style operations that bypass
-// IRP_MJ_SET_INFORMATION.
-FLT_PREOP_CALLBACK_STATUS PreFsControl(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
-    UNREFERENCED_PARAMETER(FltObjects);
-    LOG_FILE_START(0xF08)
-    logBuf->Entries[index].Param1 = (ULONG64)Data->Iopb->Parameters.FileSystemControl.Common.FsControlCode;
-    logBuf->Entries[index].Param2 = (ULONG64)Data->Iopb->Parameters.FileSystemControl.Common.InputBufferLength;
-    logBuf->Entries[index].Param3 = (ULONG64)Data->Iopb->Parameters.FileSystemControl.Common.OutputBufferLength;
-    GetFileNameSafe(Data, logBuf->Entries[index].DataPayload);
-    LOG_FILE_END(0xF08)
-    REQUEST_POSTOP()
-}
-
-// IRP_MJ_DIRECTORY_CONTROL — directory enumerations (FindFirst/NextFile),
-// notify-change-directory. Useful for spotting recon / file-listing.
-FLT_PREOP_CALLBACK_STATUS PreDirectoryControl(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
-    UNREFERENCED_PARAMETER(FltObjects);
-    LOG_FILE_START(0xF09)
-    logBuf->Entries[index].Param1 = (ULONG64)Data->Iopb->MinorFunction;
-    logBuf->Entries[index].Param2 = (ULONG64)Data->Iopb->Parameters.DirectoryControl.QueryDirectory.Length;
-    logBuf->Entries[index].Param3 = (ULONG64)Data->Iopb->Parameters.DirectoryControl.QueryDirectory.FileInformationClass;
-    GetFileNameSafe(Data, logBuf->Entries[index].DataPayload);
-    LOG_FILE_END(0xF09)
-    REQUEST_POSTOP()
-}
-
-// IRP_MJ_QUERY_INFORMATION — NtQueryInformationFile(HANDLE, PIO_STATUS_BLOCK,
-//                              PVOID FileInfo, ULONG Length,
-//                              FILE_INFORMATION_CLASS Class)
 FLT_PREOP_CALLBACK_STATUS PreQueryInfo(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
-    UNREFERENCED_PARAMETER(FltObjects);
-    LOG_FILE_START(0xF05)
-    logBuf->Entries[index].Param1 = (ULONG64)Data->Iopb->Parameters.QueryFileInformation.FileInformationClass;
-    logBuf->Entries[index].Param2 = (ULONG64)Data->Iopb->Parameters.QueryFileInformation.Length;
-    logBuf->Entries[index].Param3 = (ULONG64)Data->Iopb->Parameters.QueryFileInformation.InfoBuffer;
-    GetFileNameSafe(Data, logBuf->Entries[index].DataPayload);
-    LOG_FILE_END(0xF05)
-    REQUEST_POSTOP()
+    UNREFERENCED_PARAMETER(CompletionContext);
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG callerPid = FltGetRequestorProcessId(Data);
+    if (logBuf && logBuf->Policy.DropNoisyQueries && !MfIsTrackedPid(logBuf, callerPid)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME];
+    if (!MfShouldLog(logBuf, callerPid, &ppid, img)) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY e = MfClaimEntry(logBuf, callerPid, ppid, img, &seq);
+    e->Param1 = (ULONG64)Data->Iopb->Parameters.QueryFileInformation.FileInformationClass;
+    e->Param2 = (ULONG64)Data->Iopb->Parameters.QueryFileInformation.Length;
+    e->Param3 = (ULONG64)Data->Iopb->Parameters.QueryFileInformation.InfoBuffer;
+    GetFileNameCached(Data, FltObjects, e->DataPayload);
+    MfCommitEntry(e, 0xF05, seq);
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+}
+
+FLT_PREOP_CALLBACK_STATUS PreRead(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
+    UNREFERENCED_PARAMETER(CompletionContext);
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG callerPid = FltGetRequestorProcessId(Data);
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME];
+    if (!MfShouldLog(logBuf, callerPid, &ppid, img)) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY e = MfClaimEntry(logBuf, callerPid, ppid, img, &seq);
+    e->Param1 = (ULONG64)Data->Iopb->Parameters.Read.Length;
+    e->Param2 = (ULONG64)Data->Iopb->Parameters.Read.ByteOffset.QuadPart;
+    e->Param3 = (ULONG64)Data->Iopb->Parameters.Read.Key;
+    e->Param4 = (ULONG64)Data->Iopb->Parameters.Read.ReadBuffer;
+    e->Param5 = (ULONG64)Data->Iopb->Parameters.Read.MdlAddress;
+    GetFileNameCached(Data, FltObjects, e->DataPayload);
+    MfCommitEntry(e, 0xF06, seq);
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+}
+
+FLT_PREOP_CALLBACK_STATUS PreCleanup(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
+    UNREFERENCED_PARAMETER(CompletionContext);
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG callerPid = FltGetRequestorProcessId(Data);
+    if (logBuf && logBuf->Policy.DropNoisyQueries && !MfIsTrackedPid(logBuf, callerPid)) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME];
+    if (!MfShouldLog(logBuf, callerPid, &ppid, img)) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY e = MfClaimEntry(logBuf, callerPid, ppid, img, &seq);
+    GetFileNameCached(Data, FltObjects, e->DataPayload);
+    MfCommitEntry(e, 0xF07, seq);
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+}
+
+FLT_PREOP_CALLBACK_STATUS PreFsControl(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
+    UNREFERENCED_PARAMETER(CompletionContext);
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG callerPid = FltGetRequestorProcessId(Data);
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME];
+    if (!MfShouldLog(logBuf, callerPid, &ppid, img)) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY e = MfClaimEntry(logBuf, callerPid, ppid, img, &seq);
+    e->Param1 = (ULONG64)Data->Iopb->Parameters.FileSystemControl.Common.FsControlCode;
+    e->Param2 = (ULONG64)Data->Iopb->Parameters.FileSystemControl.Common.InputBufferLength;
+    e->Param3 = (ULONG64)Data->Iopb->Parameters.FileSystemControl.Common.OutputBufferLength;
+    GetFileNameCached(Data, FltObjects, e->DataPayload);
+    MfCommitEntry(e, 0xF08, seq);
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+}
+
+FLT_PREOP_CALLBACK_STATUS PreDirectoryControl(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
+    UNREFERENCED_PARAMETER(CompletionContext);
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG callerPid = FltGetRequestorProcessId(Data);
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME];
+    if (!MfShouldLog(logBuf, callerPid, &ppid, img)) return FLT_PREOP_SUCCESS_NO_CALLBACK;
+
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY e = MfClaimEntry(logBuf, callerPid, ppid, img, &seq);
+    e->Param1 = (ULONG64)Data->Iopb->MinorFunction;
+    e->Param2 = (ULONG64)Data->Iopb->Parameters.DirectoryControl.QueryDirectory.Length;
+    e->Param3 = (ULONG64)Data->Iopb->Parameters.DirectoryControl.QueryDirectory.FileInformationClass;
+    GetFileNameCached(Data, FltObjects, e->DataPayload);
+    MfCommitEntry(e, 0xF09, seq);
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
 // ===================================================================
 // Minifilter Registration
 // ===================================================================
+NTSTATUS FilterUnload(FLT_FILTER_UNLOAD_FLAGS Flags);
+
+CONST FLT_CONTEXT_REGISTRATION ContextRegistration[] = {
+    {
+        FLT_STREAM_CONTEXT,
+        0,
+        NULL,
+        sizeof(NANGA_STREAM_CONTEXT),
+        NANGA_MF_TAG,
+        NULL,
+        NULL,
+        NULL
+    },
+    { FLT_CONTEXT_END }
+};
+
 CONST FLT_OPERATION_REGISTRATION Callbacks[] = {
-    { IRP_MJ_CREATE,             0, PreCreate,         PostFile },
-    { IRP_MJ_READ,               0, PreRead,           PostFile },
-    { IRP_MJ_WRITE,              0, PreWrite,          PostFile },
-    { IRP_MJ_CLEANUP,            0, PreCleanup,        PostFile },
-    { IRP_MJ_SET_INFORMATION,    0, PreSetInfo,        PostFile },
-    { IRP_MJ_QUERY_INFORMATION,  0, PreQueryInfo,      PostFile },
-    { IRP_MJ_DIRECTORY_CONTROL,  0, PreDirectoryControl, PostFile },
-    { IRP_MJ_FILE_SYSTEM_CONTROL,0, PreFsControl,      PostFile },
-    { IRP_MJ_DEVICE_CONTROL,     0, PreDeviceControl,  PostFile },
+    { IRP_MJ_CREATE,              0, PreCreate,           PostCreate },
+    { IRP_MJ_READ,                FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO, PreRead,             NULL },
+    { IRP_MJ_WRITE,               FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO, PreWrite,            NULL },
+    { IRP_MJ_CLEANUP,             FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO, PreCleanup,          NULL },
+    { IRP_MJ_SET_INFORMATION,     FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO, PreSetInfo,          NULL },
+    { IRP_MJ_QUERY_INFORMATION,   FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO, PreQueryInfo,        NULL },
+    { IRP_MJ_DIRECTORY_CONTROL,   FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO, PreDirectoryControl, NULL },
+    { IRP_MJ_FILE_SYSTEM_CONTROL, FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO, PreFsControl,        NULL },
+    { IRP_MJ_DEVICE_CONTROL,      FLTFL_OPERATION_REGISTRATION_SKIP_PAGING_IO, PreDeviceControl,    NULL },
     { IRP_MJ_OPERATION_END }
 };
 
 CONST FLT_REGISTRATION FilterRegistration = {
-    sizeof( FLT_REGISTRATION ), 
+    sizeof(FLT_REGISTRATION),
     FLT_REGISTRATION_VERSION,
-    0, 
-    NULL, 
-    Callbacks, 
-    FilterUnload, // <-- THE FIX: Filter Manager now knows how to unload the driver
+    0,
+    ContextRegistration,
+    Callbacks,
+    FilterUnload,
     NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 
 // ===================================================================
 // Initialization & Unload
 // ===================================================================
-NTSTATUS OpenSharedMemory() {
-    OBJECT_ATTRIBUTES oa; UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\BaseNamedObjects\\SyscallLog");
-    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+static NTSTATUS OpenSharedMemory(VOID) {
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\BaseNamedObjects\\SyscallLog");
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     NTSTATUS status = ZwOpenSection(&g_hSection, SECTION_ALL_ACCESS, &oa);
     if (!NT_SUCCESS(status)) return status;
+
     PVOID sectionObj = NULL;
     status = ObReferenceObjectByHandle(g_hSection, SECTION_ALL_ACCESS, NULL, KernelMode, &sectionObj, NULL);
     if (NT_SUCCESS(status)) {
         SIZE_T viewSize = sizeof(SYSCALL_LOG_BUFFER);
         status = MmMapViewInSystemSpace(sectionObj, &g_RingBuffer, &viewSize);
         ObDereferenceObject(sectionObj);
+        if (NT_SUCCESS(status) && g_RingBuffer) {
+            PSYSCALL_LOG_BUFFER lb = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+            if (lb->Magic != NANGA_SHARED_MAGIC || lb->Version != NANGA_SHARED_VERSION) {
+                DbgPrint("[Minifilter] ABI mismatch (magic=0x%08X ver=%lu, expected %lu)!\n",
+                         lb->Magic, lb->Version, NANGA_SHARED_VERSION);
+                MmUnmapViewInSystemSpace(g_RingBuffer);
+                g_RingBuffer = NULL;
+                ZwClose(g_hSection);
+                g_hSection = NULL;
+                return STATUS_REVISION_MISMATCH;
+            }
+        }
+    }
+    if (!NT_SUCCESS(status) && g_hSection) {
+        ZwClose(g_hSection);
+        g_hSection = NULL;
     }
     return status;
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     UNREFERENCED_PARAMETER(RegistryPath);
-    if (!NT_SUCCESS(OpenSharedMemory())) {
-        DbgPrint("[Minifilter] Failed to open SyscallLog. Load Core Driver first!\n");
-        return STATUS_UNSUCCESSFUL;
+    RtlZeroMemory(g_MfPidCache, sizeof(g_MfPidCache));
+    g_MfPidLock = 0;
+
+    NTSTATUS status = OpenSharedMemory();
+    if (!NT_SUCCESS(status)) {
+        DbgPrint("[Minifilter] Failed to open SyscallLog (0x%08X). Load Core Driver first!\n", status);
+        return status;
     }
-    // Debug: show tracked PIDs on load
-    if (g_RingBuffer) {
-        PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-        DbgPrint("[Minifilter] Shared memory opened. PidCount=%lu\n", logBuf->PidCount);
-        for (LONG i = 0; i < logBuf->PidCount && i < 10; i++) {
-            DbgPrint("[Minifilter]   TrackedPids[%lu]=%lu\n", i, logBuf->TrackedPids[i]);
-        }
-    }
-    NTSTATUS status = FltRegisterFilter(DriverObject, &FilterRegistration, &g_FilterHandle);
+
+    status = FltRegisterFilter(DriverObject, &FilterRegistration, &g_FilterHandle);
     if (NT_SUCCESS(status)) {
         status = FltStartFiltering(g_FilterHandle);
-        if (!NT_SUCCESS(status)) FltUnregisterFilter(g_FilterHandle);
+        if (!NT_SUCCESS(status)) {
+            FltUnregisterFilter(g_FilterHandle);
+            g_FilterHandle = NULL;
+        }
     }
-    if (NT_SUCCESS(status)) DbgPrint("[Minifilter] Nanga File System Sensor Active.\n");
-    return status;
+    if (!NT_SUCCESS(status)) {
+        if (g_RingBuffer) { MmUnmapViewInSystemSpace(g_RingBuffer); g_RingBuffer = NULL; }
+        if (g_hSection)   { ZwClose(g_hSection); g_hSection = NULL; }
+        return status;
+    }
+
+    DbgPrint("[Minifilter] Nanga File System Sensor v2 Active (stream-ctx, skip-paging-io, per-CPU).\n");
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS FilterUnload(FLT_FILTER_UNLOAD_FLAGS Flags) {
     UNREFERENCED_PARAMETER(Flags);
-    FltUnregisterFilter(g_FilterHandle);
-    if (g_RingBuffer) MmUnmapViewInSystemSpace(g_RingBuffer);
-    if (g_hSection) ZwClose(g_hSection);
+    if (g_FilterHandle) {
+        FltUnregisterFilter(g_FilterHandle);
+        g_FilterHandle = NULL;
+    }
+    PVOID rb = InterlockedExchangePointer(&g_RingBuffer, NULL);
+    MemoryBarrier();
+    if (rb) MmUnmapViewInSystemSpace(rb);
+    if (g_hSection) { ZwClose(g_hSection); g_hSection = NULL; }
     DbgPrint("[Minifilter] Nanga File System Sensor Unloaded.\n");
     return STATUS_SUCCESS;
 }

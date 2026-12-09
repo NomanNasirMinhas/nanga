@@ -37,19 +37,20 @@ Nanga captures every meaningful kernel interaction — syscalls, file operations
 
 | Category | Details |
 |---|---|
-| **SSDT Hooking** | 34 hooked Nt* syscalls covering memory, process, thread, token, section, and sync operations |
-| **Direct Syscall Detection** | Flags calls where the user-mode RIP is outside `ntdll.dll` (SSN bit 31 set) — detects userland EDR bypass attempts |
-| **File System Monitoring** | Minifilter driver at altitude 420000 intercepts 9 IRP_MJ operations (create, read, write, ioctl, set-info, query-info, cleanup, fsctl, directory) |
-| **Registry Monitoring** | `CmRegisterCallbackEx` at altitude 320000 captures all `RegNt*` operations |
-| **Network Monitoring** | 14 WFP ALE callouts: TCP/UDP connect & accept (IPv4/IPv6), transport-layer per-packet events, IP-packet and MAC-layer frames |
-| **DLL Load Tracking** | Rust agent DLL (`sheldon_agent.dll`) hooks `LdrLoadDll` via MinHook and writes events to the shared ring buffer |
-| **Process & Thread Tracking** | `PsSetCreateProcessNotifyRoutineEx` + `PsSetCreateThreadNotifyRoutine` for every spawn/exit with full command-line capture |
-| **Transitive PID Tracking** | When a tracked process opens a handle to another process, that target is automatically added to the tracked set |
-| **Memory Dump on Inject** | `NtWriteVirtualMemory` triggers an automatic `ReadProcessMemory` dump of the written region to a `.bin` file |
-| **Handle Resolution** | 256-slot handle cache resolves (caller_pid, handle) → target PID + image name + object path at hook time |
-| **Semantic Decoding** | Reader emits human-readable flag names (`PAGE_EXECUTE_READWRITE`, `PROCESS_ALL_ACCESS`, etc.) rather than raw integers |
-| **JSONL Output** | One event per line; pipe-friendly and directly loadable by any log analysis tool |
-| **SSN Override Registry** | `ConfigureSsns` command discovers live SSNs from `ntdll.dll` and writes them to the registry, so the driver survives OS updates without a recompile |
+| **SSDT Hooking** | 72+ hooked Nt* syscalls covering memory, process, thread, token, section, ALPC, file, registry, and sync operations; MDL+IPI stop-the-world patching + active-call rundown drain |
+| **Direct & Indirect Syscall Detection** | Flags direct syscalls (RIP outside `ntdll.dll`, bit 31), indirect syscalls (ntdll stub SSN mismatch, bit 29), WoW64 callers (bit 28), and `MEM_PRIVATE` unbacked stack-frame callers |
+| **Multi-Driver Kernel Auditing** | `-D`/`--driver` or auto-on-load audits up to 8 loaded drivers concurrently: `MajorFunction` IOCTL/IRP hooks + async completion routines (`0xD07`), Zw stack attribution, and curated `ntoskrnl` inline detours |
+| **File System Monitoring** | Minifilter driver at altitude 420000 with `FLT_STREAM_CONTEXT` name caching, `SKIP_PAGING_IO`, write previews, and pre-delete/overwrite forensic snapshots (`0xF0A`) |
+| **Registry Monitoring** | `CmRegisterCallbackEx` at altitude 320000 captures high-signal value/key ops with TCP/IP noise suppression and `ProbeForRead`-hardened data capture |
+| **Network Monitoring & PCAPNG** | 14 IRQL-safe WFP callouts (ALE, Transport, IP, MAC) with automatic Wireshark-ready `capture.pcapng` export annotated with PID/image comments |
+| **User-Mode Agent DLL** | Thread-safe Rust DLL (`sheldon_agent.dll`) hooks `LdrLoadDll`, `CreateProcessInternalW`, SChannel TLS + SNI, lazy OpenSSL/BoringSSL, WinHTTP, WinINet, DNS (`DnsQuery_W`/`GetAddrInfoExW`), and sync/overlapped Winsock |
+| **Early-Bird Injection** | Kernel `\BaseNamedObjects\NangaInjectEvent` wakes `reader.exe` in <0.1 ms when a tracked child spawns (`-i`) |
+| **Live Behavioral Detection** | Real-time 11-rule streaming detector (`alerts.jsonl`) for PPID spoofing, injection chains, process hollowing, LSASS access, BYOVD primitives, RWX unpackers, persistence, and PE/high-entropy dump scanning |
+| **Process Identity & PPID Spoofing** | Kernel compares `CreatingThreadId.UniqueProcess` vs `ParentProcessId` (`ENTRY_FLAG_PPID_SPOOFED`) and auto-tracks children even under spoofed PPID; reader enriches every tracked PID with SHA-256 (`BCrypt`), embedded + `.cat` catalog Authenticode signer (`WinVerifyTrust`), token Integrity Level, privileges, and WoW64 (`processes.json`) |
+| **Post-Run Analysis & Reporting** | Pure-stdlib `nanga_analyze.py` runs automatically on capture stop (disable with `--no-analyze`) to produce System Artifact Diff (`summary.json`), IOCs + STIX 2.1 (`iocs.json`, `iocs.csv`, `iocs_stix.json`), reassembled HTTP/TLS streams (`http_streams.json`), indexed SQLite DB with 8 analyst views (`session.db`), and a standalone offline dark-mode `report.html` with MITRE ATT&CK matrix & risk score |
+| **Forensic Dumping** | Async `DumpWorkerThread` captures remote `NtWriteVirtualMemory` payloads, `NtProtectVirtualMemory` RW→RX/RWX unpacked regions, and pre-delete file snapshots |
+| **Per-CPU Lock-Free Rings & LZ4 Archive** | 16 cache-line-isolated per-CPU lanes × 4096 × 920 B with seqlock sequence verification, hardened SYSTEM+Admin DACL, kernel-side filter policies, and rotating LZ4-compressed `.nbin` segments |
+| **Dynamic SSN & Offset Overrides** | `ConfigureSsns` and `ConfigureOffsets` plus `RtlGetVersion` build detection survive Windows updates without recompiling |
 
 ---
 
@@ -86,20 +87,22 @@ Nanga captures every meaningful kernel interaction — syscalls, file operations
               └───────────────────────────────┘
 ```
 
-### Shared Memory Wire Format
+### Shared Memory Wire Format (v2)
 
-The ring buffer is a `SYSCALL_LOG_BUFFER` containing 4096 entries. Each `SYSCALL_LOG_ENTRY` is **596 bytes**:
+The ring buffer (`SYSCALL_LOG_BUFFER`, `NANGA_SHARED_VERSION = 2`) uses **16 cache-line-isolated per-CPU ring lanes** (`16 × 4096 = 65,536` slots, ~60 MB) secured by a **SYSTEM + Administrators DACL**. Each `SYSCALL_LOG_ENTRY` is **920 bytes** (8-byte aligned) committed via a seqlock `Sequence` sentinel:
 
 | Field | Size | Description |
 |---|---|---|
-| Timestamp | 8 B | `KeQuerySystemTime` tick count |
+| Timestamp / Sequence | 8+4 B | `KeQuerySystemTimePrecise` (100ns UTC) + atomic seqlock commit sequence |
 | ProcessId / ParentProcessId | 4+4 B | Caller and parent PIDs |
 | ThreadId / TargetProcessId | 4+4 B | Caller thread, resolved target PID |
-| SSN | 4 B | Syscall number (bit 31 = direct syscall flag) |
+| SSN | 4 B | Syscall number (`bit 31` direct, `bit 30` driver origin, `bit 29` indirect, `bit 28` WoW64) |
 | ImageName / TargetImageName | 16+16 B | Short image names |
 | Param1–Param8 | 8×8 B | Raw syscall arguments |
-| DataPayload | 256 B | Kernel-resolved name (file path, registry key, etc.) |
-| Returns | variable | Named output fields (BaseAddress, RegionSize, etc.) |
+| UserRip / StackFrames[6] | 8+48 B | Trap-frame RIP + top user-mode return addresses |
+| StackDepth / EntryFlags / WrittenDataLen | 1+1+2 B | Stack frame count, entry flags (unbacked/WoW64/delete-snapshot/async), preview length |
+| DataPayload / WrittenData | 256+256 B | Kernel-resolved path/key/device name + buffer preview |
+| Returns | 216 B | Named output fields (`SYSCALL_RETURNS`) + `ResultStatus` |
 
 ### Synthetic SSN Assignments
 
@@ -108,9 +111,10 @@ The ring buffer is a `SYSCALL_LOG_BUFFER` containing 4096 entries. Each `SYSCALL
 | `0x777` | Thread creation |
 | `0x888 / 0x889` | Process create / exit |
 | `0x999` | Registry callbacks |
-| `0xF01–0xF09` | File system (minifilter IRP_MJ) |
+| `0xA01–0xA05` | Win32k shadow SSDT hooks |
+| `0xD01–0xD07` | Driver audit (info, IOCTL, IRP, kernel API, load, unload, async IOCTL done) |
+| `0xF01–0xF0A` | File system (minifilter IRP_MJ + pre-delete snapshot `0xF0A`) |
 | `0x4E01–0x4E0E` | WFP network callouts |
-| `0xBC1–0xBC2` | Agent DLL (init / DLL load) |
 
 ---
 
@@ -215,7 +219,9 @@ cargo build --release
 Open `reader\reader.vcxproj` in Visual Studio and build **Release | x64**, or from the command line:
 
 ```cmd
-cl.exe /W4 reader\reader.cpp /link psapi.lib /OUT:reader.exe
+cl.exe /std:c++20 /O2 /EHsc /W3 /Ireader reader\reader.cpp ^
+  /link psapi.lib tdh.lib advapi32.lib bcrypt.lib wintrust.lib crypt32.lib ^
+  /OUT:reader\x64\Release\reader.exe
 ```
 
 #### 5. Sign the drivers
@@ -282,20 +288,46 @@ This reads live SSNs from `ntdll.dll` and writes them to the driver's registry p
 ### Attach to a running process
 
 ```cmd
-reader.exe <PID>
+# Attach to a running process (with early-bird agent injection)
+reader.exe -i <PID>
+
+# Spawn and track a new process (capture-all + live detections + PCAPNG)
+reader.exe -i -s cmd.exe /c ipconfig /all
+
+# System-wide EDR mode with kernel noise filtering and 256 MB rotating LZ4 archive
+reader.exe --edr --drop-noisy-queries --exclude-image MsMpEng.exe --max-disk-mb 256
+
+# Audit a loaded kernel driver (IOCTLs, async IRPs, Zw calls, ntoskrnl inline APIs)
+reader.exe -D target.sys
 ```
 
-### Spawn and track a new process
+Outputs per run are saved under `C:\NangaData\<run>\`:
+- `<run>.jsonl` — filtered semantic telemetry
+- `processes.json` — enriched process identities (SHA-256, embedded/catalog Authenticode status & signer CN, Integrity Level, privileges, WoW64, PPID spoofing metadata)
+- `alerts.jsonl` — live behavioral detection alerts
+- `capture.pcapng` — Wireshark-ready packet capture with PID/image comments
+- `writevm_*.bin` / `unpacked_*.bin` / `deleted_*.bin` — automated forensic dumps
+- `*.seg000.nbin` — compact LZ4-compressed rotating raw archive
+- **Auto-generated analysis suite** (skip with `--no-analyze`, or re-run offline via `python nanga_analyze.py <run_dir>`):
+  - `report.html` — standalone offline interactive triage report (MITRE ATT&CK heatmap, risk score/verdict, filterable Alerts/Diff/Network/IOCs/Dumps/Timeline tabs)
+  - `session.db` — indexed SQLite database with 8 prebuilt analyst views (`v_process_tree`, `v_injections`, `v_network_flows`, `v_file_changes`, `v_reg_changes`, `v_evasion_syscalls`, `v_driver_activity`, `v_unsigned_processes`)
+  - `summary.json` — executive summary, risk score, MITRE ATT&CK hits, and System Artifact Diff (files created/written/deleted, registry keys set/deleted, named objects, DLLs, drivers)
+  - `iocs.json`, `iocs.csv`, `iocs_stix.json` — defanged IOCs + STIX 2.1 indicator bundle
+  - `http_streams.json` — reassembled plaintext HTTP/TLS/OpenSSL/WinHTTP/WinINet streams
 
-```cmd
-reader.exe -s cmd.exe /c ipconfig /all
+### Offline Investigation CLI (`nanga_analyze.py`)
+
+```powershell
+# Re-run full analysis on a saved capture directory
+python nanga_analyze.py C:\NangaData\<run>
+
+# Print quick terminal analyst pivots (ATT&CK hits, unsigned processes, diff counts)
+python nanga_analyze.py C:\NangaData\<run> --pivots
+
+# Query session.db interactively with SQL (add --json for scriptable output)
+python nanga_analyze.py C:\NangaData\<run> --sql "SELECT * FROM v_evasion_syscalls"
+python nanga_analyze.py C:\NangaData\<run> --sql "SELECT * FROM v_unsigned_processes" --json
 ```
-
-The reader spawns the target suspended, registers its PID with the kernel, then resumes it. All child processes are tracked transitively.
-
-### Stop capture
-
-Press `Ctrl+C`. The reader prints a process tree summary and flushes the JSONL file (`<pid>.jsonl` in the current directory).
 
 ---
 
@@ -369,20 +401,25 @@ Direct syscall events have bit 31 set on `ssn` (e.g. `ssn: 2147483686`) and can 
 
 ```
 nanga/
-├── driver.c               # Core kernel driver (~2200 lines): SSDT hooks, WFP, registry, process/thread callbacks
-├── minifilter.c           # File system minifilter driver
-├── nanga_shared.h         # Shared wire format (SYSCALL_LOG_ENTRY, SYSCALL_LOG_BUFFER)
+├── driver.c               # Core kernel driver: SSDT hooks, WFP, registry, process/thread + PPID spoof detection
+├── driver_audit.c         # Multi-driver kernel auditing (MajorFunction IRP/IOCTL, async completion, ntoskrnl detours)
+├── minifilter.c           # File system minifilter driver (stream context caching, pre-delete snapshots)
+├── nanga_shared.h         # Shared wire format v2 (16 per-CPU seqlock lanes, filter policy, flags)
 ├── hde64.c / hde64.h      # Hacker Disassembler Engine 64 (SSN extraction from Zw* stubs)
 ├── table64.h              # HDE64 opcode table
-├── hook.h / hook-bck.h    # Legacy hook shellcode arrays (unused)
+├── nanga_analyze.py       # Pure-stdlib post-run analyzer: Artifact Diff, IOC/STIX 2.1, HTTP reassembly, SQLite, HTML report
 │
 ├── reader/
-│   └── reader.cpp         # User-mode ring buffer reader + JSONL emitter (~1358 lines)
+│   ├── reader.cpp         # User-mode ring buffer reader, JSONL emitter, early-bird injector, dump worker
+│   ├── nanga_compress.h   # Compact TLV + LZ4 rotating .nbin writer
+│   ├── nanga_detect.h     # Real-time 11-rule behavioral detection engine (alerts.jsonl)
+│   ├── nanga_pcapng.h     # Wireshark-ready PCAPNG writer with PID/image comments
+│   └── nanga_procinfo.h   # Process identity enricher (SHA-256, embedded/catalog Authenticode, token integrity/privs)
 │
 ├── agent-dll/
-│   └── src/lib.rs         # Rust DLL: MinHook LdrLoadDll hook → ring buffer events
+│   └── src/lib.rs         # Rust DLL: SChannel/OpenSSL TLS, WinHTTP/WinINet, DNS, Winsock, LdrLoadDll hooks
 │
-├── Nanga_Manager.ps1      # PowerShell lifecycle script (Build/Sign/Install/Start/Stop/ConfigureSsns)
+├── Nanga_Manager.ps1      # PowerShell lifecycle script (Build/Sign/Install/Start/Stop/ConfigureSsns/ConfigureOffsets)
 ├── cmd.md                 # Raw build command reference
 └── plan.md                # Capture-all-filter-at-stop design document
 ```

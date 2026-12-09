@@ -19,7 +19,7 @@
 #pragma warning(disable: 4152)
 
 // ===================================================================
-// Core Structures & Globals
+// Core Structures, Dynamic Offsets & Synchronization Globals
 // ===================================================================
 #pragma pack(push, 1)
 typedef struct _SYSTEM_SERVICE_TABLE {
@@ -35,12 +35,24 @@ HANDLE g_hSection = NULL;
 PSYSTEM_SERVICE_TABLE g_SSDT = NULL;
 PSYSTEM_SERVICE_TABLE g_Win32kSSDT = NULL;
 LARGE_INTEGER g_RegCookie;
+static BOOLEAN g_RegCallbackRegistered = FALSE;
+static BOOLEAN g_ProcessNotifyRegistered = FALSE;
+static BOOLEAN g_ThreadNotifyRegistered = FALSE;
+
+// Active hook call counters for deterministic DriverUnload draining.
+static volatile LONG g_ActiveHookCalls = 0;
+static volatile LONG g_ActiveBlockingCalls = 0;
+
+// Early-bird injection notification event (\BaseNamedObjects\NangaInjectEvent).
+static HANDLE  g_hInjectEvent = NULL;
+static PKEVENT g_InjectEvent  = NULL;
 
 // Win32k SSDT hooks (shadow table for GUI syscalls)
 static volatile BOOLEAN g_Win32kInitialized = FALSE;
+static PVOID g_Win32kRetryThread = NULL;
 ULONG g_SSN_NtUserSetWindowLongPtr = 0; LONG g_OrigEnt_NtUserSetWindowLongPtr = 0; PVOID g_OrigAddr_NtUserSetWindowLongPtr = NULL; PVOID g_Cave_NtUserSetWindowLongPtr = NULL;
 ULONG g_SSN_NtUserSetProp = 0;          LONG g_OrigEnt_NtUserSetProp = 0;          PVOID g_OrigAddr_NtUserSetProp = NULL;          PVOID g_Cave_NtUserSetProp = NULL;
-ULONG g_SSN_NtUserSendMessage = 0;       LONG g_OrigEnt_NtUserSendMessage = 0;       PVOID g_OrigAddr_NtUserSendMessage = NULL;       PVOID g_Cave_NtUserSendMessage = NULL;
+ULONG g_SSN_NtUserSendMessage = 0;      LONG g_OrigEnt_NtUserSendMessage = 0;      PVOID g_OrigAddr_NtUserSendMessage = NULL;      PVOID g_Cave_NtUserSendMessage = NULL;
 ULONG g_SSN_NtUserPostMessage = 0;      LONG g_OrigEnt_NtUserPostMessage = 0;      PVOID g_OrigAddr_NtUserPostMessage = NULL;      PVOID g_Cave_NtUserPostMessage = NULL;
 ULONG g_SSN_NtUserMessageCall = 0;      LONG g_OrigEnt_NtUserMessageCall = 0;      PVOID g_OrigAddr_NtUserMessageCall = NULL;      PVOID g_Cave_NtUserMessageCall = NULL;
 #define WIN32K_MAX_RETRIES 30
@@ -49,47 +61,43 @@ ULONG g_SSN_NtUserMessageCall = 0;      LONG g_OrigEnt_NtUserMessageCall = 0;   
 // WFP deferred registration state
 static volatile BOOLEAN g_WfpRegistered = FALSE;
 static volatile BOOLEAN g_DriverUnloading = FALSE;
-// Reference to the WFP retry thread + an event that DriverUnload sets so the
-// thread wakes immediately out of its sleep instead of waiting for the next
-// retry tick. Both populated only if a retry thread was spawned.
 static PVOID g_WfpRetryThread = NULL;
-static KEVENT g_UnloadEvent;   // initialized in DriverEntry
+static KEVENT g_UnloadEvent;
 #define WFP_MAX_RETRIES 30
 #define WFP_RETRY_INTERVAL_MS 2000
 
-// SSN-override registry path cache.  DriverEntry copies the service path
-// here so the install macros can read DWORD overrides from
-//     HKLM\SYSTEM\CurrentControlSet\Services\Nanga_Core\Parameters\Ssns
-// keyed by the Zw* name (e.g. "ZwWriteVirtualMemory" -> 0x003A).  Useful
-// when a Windows update changes a syscall's SSN and we don't want to
-// recompile the driver — drop the new value into the registry and reload.
+// Service registry path cache (Parameters\Ssns and Parameters\Offsets).
 #define NANGA_REGPATH_MAX 512
 static WCHAR g_RegistryPathBuf[NANGA_REGPATH_MAX];
 static UNICODE_STRING g_RegistryPath = { 0, 0, NULL };
 
-// Direct-syscall detection: ntdll.dll is loaded at the same base address in
-// ALL user-mode processes per boot session (ASLR is per-boot).  We resolve
-// the range once (lazy) and cache it globally.  If the user-mode RIP stored
-// in the trap frame is outside this range, the syscall was invoked directly
-// from non-ntdll code (a "direct syscall").
+// Dynamic OS structure offsets (populated in DriverEntry via RtlGetVersion +
+// optional HKLM\...\Nanga_Core\Parameters\Offsets overrides).
+static ULONG g_OffKthreadTrapFrame   = 0x90; // Win10 1903+ / Win11 x64 default (0x80 on older builds)
+static ULONG g_OffPebLdr             = 0x18;
+static ULONG g_OffLdrInMemOrder      = 0x20;
+static ULONG g_OffLdrInMemField      = 0x10;
+static ULONG g_OffLdrDllBase         = 0x30;
+static ULONG g_OffLdrSize            = 0x40;
+static ULONG g_OffLdrBaseName        = 0x58;
+static ULONG g_OffKldrDllBase        = 0x30;
+static ULONG g_OffKldrSize           = 0x40;
+
+// Cached per-boot ntdll.dll user-mode base & size for direct/indirect syscall detection.
 static ULONG64 g_NtdllBase = 0;
 static ULONG64 g_NtdllSize = 0;
 
-// Undocumented but exported since Vista. Returns 15-byte short image name.
 extern PCHAR PsGetProcessImageFileName(PEPROCESS Process);
-// Undocumented but exported since Vista. Returns user-mode PEB address.
-// Declared as PVOID return (WDK forward-declares PEB as incomplete type).
 extern PVOID PsGetProcessPeb(PEPROCESS Process);
-// The remaining Ps* exports vary by WDK / Windows build. Resolve them at
-// runtime via MmGetSystemRoutineAddress so the driver still links on kits
-// where the import library doesn't declare them.
 typedef PEPROCESS (*PsGetNextProcess_t)(PEPROCESS Process);
 typedef PVOID     (*PsGetProcessWin32Process_t)(PEPROCESS Process);
 typedef HANDLE    (*PsGetProcessInheritedFromUniqueProcessId_t)(PEPROCESS Process);
+typedef PVOID     (*PsGetProcessWow64Process_t)(PEPROCESS Process);
 static PsGetNextProcess_t                         g_PsGetNextProcess = NULL;
 static PsGetProcessWin32Process_t                 g_PsGetProcessWin32Process = NULL;
 static PsGetProcessInheritedFromUniqueProcessId_t g_PsGetProcessInheritedFromUniqueProcessId = NULL;
-// RTL_ATOM / PRTL_ATOM are not always defined in kernel-mode WDK headers.
+static PsGetProcessWow64Process_t                 g_PsGetProcessWow64Process = NULL;
+
 #ifndef RTL_ATOM
 typedef USHORT RTL_ATOM;
 #endif
@@ -98,138 +106,246 @@ typedef RTL_ATOM *PRTL_ATOM;
 #endif
 
 // ===================================================================
-// PID -> {PPID, ImageName} cache
-// Populated by ProcessNotify on create; consulted on every event.
-// All access at PASSIVE_LEVEL (FAST_MUTEX), matching every callsite.
+// Dynamic OS Offset Discovery (RtlGetVersion + Registry Overrides)
 // ===================================================================
+static ULONG ReadRegDwordParam(PCWSTR subKey, PCWSTR valueName, ULONG fallback) {
+    if (g_RegistryPath.Length == 0 || !subKey || !valueName) return fallback;
+    USHORT baseChars = g_RegistryPath.Length / sizeof(WCHAR);
+    ULONG subChars = 0; while (subKey[subChars]) subChars++;
+    if ((SIZE_T)baseChars + subChars >= NANGA_REGPATH_MAX) return fallback;
+
+    WCHAR fullPath[NANGA_REGPATH_MAX];
+    RtlCopyMemory(fullPath, g_RegistryPath.Buffer, g_RegistryPath.Length);
+    RtlCopyMemory(fullPath + baseChars, subKey, subChars * sizeof(WCHAR));
+
+    UNICODE_STRING keyPath;
+    keyPath.Buffer        = fullPath;
+    keyPath.Length        = (USHORT)((baseChars + subChars) * sizeof(WCHAR));
+    keyPath.MaximumLength = sizeof(fullPath);
+
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    HANDLE hKey = NULL;
+    if (!NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ, &oa))) return fallback;
+
+    UNICODE_STRING valNameUS;
+    RtlInitUnicodeString(&valNameUS, valueName);
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    ULONG resultLen = 0;
+    ULONG out = fallback;
+    if (NT_SUCCESS(ZwQueryValueKey(hKey, &valNameUS, KeyValuePartialInformation, buf, sizeof(buf), &resultLen))) {
+        PKEY_VALUE_PARTIAL_INFORMATION pi = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+        if (pi->Type == REG_DWORD && pi->DataLength == sizeof(ULONG)) {
+            out = *(ULONG*)pi->Data;
+        }
+    }
+    ZwClose(hKey);
+    return out;
+}
+
+static VOID InitDynamicOffsets(VOID) {
+    RTL_OSVERSIONINFOW ver;
+    RtlZeroMemory(&ver, sizeof(ver));
+    ver.dwOSVersionInfoSize = sizeof(ver);
+    if (NT_SUCCESS(RtlGetVersion(&ver))) {
+        // KTHREAD.TrapFrame shifted from 0x80 to 0x90 in Windows 10 1903 (build 18362+).
+        g_OffKthreadTrapFrame = (ver.dwBuildNumber >= 18362) ? 0x90 : 0x80;
+        DbgPrint("[SyscallLogger] OS Build %lu.%lu.%lu -> KTHREAD.TrapFrame=0x%X\n",
+                 ver.dwMajorVersion, ver.dwMinorVersion, ver.dwBuildNumber, g_OffKthreadTrapFrame);
+    }
+    g_OffKthreadTrapFrame = ReadRegDwordParam(L"\\Parameters\\Offsets", L"KthreadTrapFrame", g_OffKthreadTrapFrame);
+    g_OffPebLdr           = ReadRegDwordParam(L"\\Parameters\\Offsets", L"PebLdr",           g_OffPebLdr);
+    g_OffLdrInMemOrder    = ReadRegDwordParam(L"\\Parameters\\Offsets", L"LdrInMemOrder",    g_OffLdrInMemOrder);
+    g_OffLdrInMemField    = ReadRegDwordParam(L"\\Parameters\\Offsets", L"LdrInMemField",    g_OffLdrInMemField);
+    g_OffLdrDllBase       = ReadRegDwordParam(L"\\Parameters\\Offsets", L"LdrDllBase",       g_OffLdrDllBase);
+    g_OffLdrSize          = ReadRegDwordParam(L"\\Parameters\\Offsets", L"LdrSize",          g_OffLdrSize);
+    g_OffLdrBaseName      = ReadRegDwordParam(L"\\Parameters\\Offsets", L"LdrBaseName",      g_OffLdrBaseName);
+    g_OffKldrDllBase      = ReadRegDwordParam(L"\\Parameters\\Offsets", L"KldrDllBase",      g_OffKldrDllBase);
+    g_OffKldrSize         = ReadRegDwordParam(L"\\Parameters\\Offsets", L"KldrSize",         g_OffKldrSize);
+}
+
+// ===================================================================
+// Safe User/Kernel Memory Read Helpers (ProbeForRead Hardened)
+// ===================================================================
+static BOOLEAN SafeCopyFromUser(PVOID dst, PVOID src, SIZE_T len) {
+    if (!dst || !src || len == 0) return FALSE;
+    __try {
+        if (ExGetPreviousMode() == UserMode) {
+            ProbeForRead(src, len, 1);
+        } else {
+            if (!MmIsAddressValid(src)) return FALSE;
+        }
+        RtlCopyMemory(dst, src, len);
+        return TRUE;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return FALSE;
+    }
+}
+
+static VOID CopyStringSafe(PUCHAR Dest, PCUNICODE_STRING Source) {
+    if (!Dest || !Source) return;
+    UNICODE_STRING localUs = { 0 };
+    if (!SafeCopyFromUser(&localUs, (PVOID)Source, sizeof(UNICODE_STRING))) return;
+    if (!localUs.Buffer || localUs.Length == 0) return;
+
+    ULONG wchars = localUs.Length / sizeof(WCHAR);
+    if (wchars > MAX_PAYLOAD - 1) wchars = MAX_PAYLOAD - 1;
+    WCHAR wbuf[MAX_PAYLOAD];
+    if (!SafeCopyFromUser(wbuf, localUs.Buffer, wchars * sizeof(WCHAR))) return;
+
+    for (ULONG i = 0; i < wchars; i++) {
+        WCHAR w = wbuf[i];
+        Dest[i] = (w >= 0x20 && w < 0x7F) ? (UCHAR)w : ((w == 0x09) ? ' ' : '.');
+    }
+    Dest[wchars] = '\0';
+}
+
+static VOID CopyObjectAttributesNameSafe(PUCHAR Dest, POBJECT_ATTRIBUTES ObjectAttributes) {
+    if (!Dest || !ObjectAttributes) return;
+    OBJECT_ATTRIBUTES localOa;
+    if (!SafeCopyFromUser(&localOa, ObjectAttributes, sizeof(OBJECT_ATTRIBUTES))) return;
+    if (localOa.ObjectName) CopyStringSafe(Dest, localOa.ObjectName);
+}
+
+// ===================================================================
+// IRQL-Safe Sharded Hash Table: PID -> {PPID, ImageName, IsWow64}
+// Legal at DISPATCH_LEVEL (used by WFP callouts + all hooks).
+// ===================================================================
+#define PID_CACHE_BUCKETS 4096
 typedef struct _PID_CACHE_ENTRY {
     ULONG   Pid;
     ULONG   Ppid;
     UCHAR   Image[MAX_IMAGE_NAME];
+    BOOLEAN IsWow64;
     BOOLEAN Valid;
 } PID_CACHE_ENTRY;
 
-static PID_CACHE_ENTRY g_PidCache[MAX_TRACKED_PIDS];
-static FAST_MUTEX g_PidCacheLock;
+static PID_CACHE_ENTRY g_PidCache[PID_CACHE_BUCKETS];
+static EX_SPIN_LOCK    g_PidCacheLock = 0;
 
-static VOID CachePut(ULONG pid, ULONG ppid, PUCHAR image16) {
+static __forceinline ULONG PidCacheHash(ULONG pid) {
+    return ((pid >> 2) * 2654435761u) & (PID_CACHE_BUCKETS - 1);
+}
+
+static VOID CachePut(ULONG pid, ULONG ppid, const UCHAR* image16, BOOLEAN isWow64) {
     if (pid == 0) return;
-    ExAcquireFastMutex(&g_PidCacheLock);
-    ULONG slot = MAX_TRACKED_PIDS, empty = MAX_TRACKED_PIDS;
-    for (ULONG i = 0; i < MAX_TRACKED_PIDS; i++) {
-        if (g_PidCache[i].Valid && g_PidCache[i].Pid == pid) { slot = i; break; }
-        if (!g_PidCache[i].Valid && empty == MAX_TRACKED_PIDS) empty = i;
+    ULONG slot = PidCacheHash(pid);
+    KIRQL irql = ExAcquireSpinLockExclusive(&g_PidCacheLock);
+    for (ULONG probe = 0; probe < 8; probe++) {
+        ULONG idx = (slot + probe) & (PID_CACHE_BUCKETS - 1);
+        if (!g_PidCache[idx].Valid || g_PidCache[idx].Pid == pid || probe == 7) {
+            g_PidCache[idx].Pid     = pid;
+            g_PidCache[idx].Ppid    = ppid;
+            g_PidCache[idx].IsWow64 = isWow64;
+            if (image16) RtlCopyMemory(g_PidCache[idx].Image, image16, MAX_IMAGE_NAME);
+            else RtlZeroMemory(g_PidCache[idx].Image, MAX_IMAGE_NAME);
+            g_PidCache[idx].Valid   = TRUE;
+            break;
+        }
     }
-    if (slot == MAX_TRACKED_PIDS) slot = empty;
-    if (slot < MAX_TRACKED_PIDS) {
-        g_PidCache[slot].Pid = pid;
-        g_PidCache[slot].Ppid = ppid;
-        if (image16) RtlCopyMemory(g_PidCache[slot].Image, image16, MAX_IMAGE_NAME);
-        else RtlZeroMemory(g_PidCache[slot].Image, MAX_IMAGE_NAME);
-        g_PidCache[slot].Valid = TRUE;
-    }
-    ExReleaseFastMutex(&g_PidCacheLock);
+    ExReleaseSpinLockExclusive(&g_PidCacheLock, irql);
 }
 
 static VOID CacheRemove(ULONG pid) {
     if (pid == 0) return;
-    ExAcquireFastMutex(&g_PidCacheLock);
-    for (ULONG i = 0; i < MAX_TRACKED_PIDS; i++) {
-        if (g_PidCache[i].Valid && g_PidCache[i].Pid == pid) {
-            g_PidCache[i].Valid = FALSE;
+    ULONG slot = PidCacheHash(pid);
+    KIRQL irql = ExAcquireSpinLockExclusive(&g_PidCacheLock);
+    for (ULONG probe = 0; probe < 8; probe++) {
+        ULONG idx = (slot + probe) & (PID_CACHE_BUCKETS - 1);
+        if (g_PidCache[idx].Valid && g_PidCache[idx].Pid == pid) {
+            g_PidCache[idx].Valid = FALSE;
             break;
         }
     }
-    ExReleaseFastMutex(&g_PidCacheLock);
+    ExReleaseSpinLockExclusive(&g_PidCacheLock, irql);
 }
 
-static BOOLEAN CacheGet(ULONG pid, PULONG outPpid, PUCHAR outImage16) {
-    BOOLEAN found = FALSE;
+static BOOLEAN CacheGet(ULONG pid, PULONG outPpid, PUCHAR outImage16, PBOOLEAN outWow64) {
     if (pid == 0) return FALSE;
-    ExAcquireFastMutex(&g_PidCacheLock);
-    for (ULONG i = 0; i < MAX_TRACKED_PIDS; i++) {
-        if (g_PidCache[i].Valid && g_PidCache[i].Pid == pid) {
-            if (outPpid) *outPpid = g_PidCache[i].Ppid;
-            if (outImage16) RtlCopyMemory(outImage16, g_PidCache[i].Image, MAX_IMAGE_NAME);
+    BOOLEAN found = FALSE;
+    ULONG slot = PidCacheHash(pid);
+    KIRQL irql = ExAcquireSpinLockShared(&g_PidCacheLock);
+    for (ULONG probe = 0; probe < 8; probe++) {
+        ULONG idx = (slot + probe) & (PID_CACHE_BUCKETS - 1);
+        if (g_PidCache[idx].Valid && g_PidCache[idx].Pid == pid) {
+            if (outPpid)    *outPpid = g_PidCache[idx].Ppid;
+            if (outImage16) RtlCopyMemory(outImage16, g_PidCache[idx].Image, MAX_IMAGE_NAME);
+            if (outWow64)   *outWow64 = g_PidCache[idx].IsWow64;
             found = TRUE;
             break;
         }
     }
-    ExReleaseFastMutex(&g_PidCacheLock);
+    ExReleaseSpinLockShared(&g_PidCacheLock, irql);
     return found;
 }
 
-static VOID ResolvePidInfo(ULONG pid, PULONG outPpid, PUCHAR outImage16) {
-    if (outPpid) *outPpid = 0;
+static VOID ResolvePidInfoEx(ULONG pid, PULONG outPpid, PUCHAR outImage16, PBOOLEAN outWow64) {
+    if (outPpid)    *outPpid = 0;
     if (outImage16) RtlZeroMemory(outImage16, MAX_IMAGE_NAME);
+    if (outWow64)   *outWow64 = FALSE;
     if (pid == 0) return;
-    if (CacheGet(pid, outPpid, outImage16)) return;
+    if (CacheGet(pid, outPpid, outImage16, outWow64)) return;
 
-    // Cache miss (pre-existing process or thread-create not yet observed).
+    // PsLookupProcessByProcessId requires IRQL <= APC_LEVEL.
+    if (KeGetCurrentIrql() > APC_LEVEL) return;
+
     PEPROCESS ep = NULL;
     if (NT_SUCCESS(PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, &ep))) {
         UCHAR localImg[MAX_IMAGE_NAME] = { 0 };
         PCHAR img = PsGetProcessImageFileName(ep);
         if (img) RtlCopyMemory(localImg, img, MAX_IMAGE_NAME - 1);
-        // Also resolve the parent PID from the EPROCESS block so that
-        // the reader always receives a real ppid instead of 0.
         ULONG localPpid = g_PsGetProcessInheritedFromUniqueProcessId
             ? (ULONG)(ULONG_PTR)g_PsGetProcessInheritedFromUniqueProcessId(ep)
             : 0;
+        BOOLEAN isWow64 = (g_PsGetProcessWow64Process && g_PsGetProcessWow64Process(ep) != NULL);
         ObDereferenceObject(ep);
+
         if (outImage16) RtlCopyMemory(outImage16, localImg, MAX_IMAGE_NAME);
-        if (outPpid) *outPpid = localPpid;
-        CachePut(pid, localPpid, localImg);
+        if (outPpid)    *outPpid = localPpid;
+        if (outWow64)   *outWow64 = isWow64;
+        CachePut(pid, localPpid, localImg, isWow64);
     }
 }
 
+static VOID ResolvePidInfo(ULONG pid, PULONG outPpid, PUCHAR outImage16) {
+    ResolvePidInfoEx(pid, outPpid, outImage16, NULL);
+}
+
 // ===================================================================
-// Per-(caller PID, handle value) handle resolution cache.
-//
-// Hot syscalls (NtAllocateVirtualMemory, NtWriteVirtualMemory, ...) tend
-// to be invoked over and over against the SAME ProcessHandle. Without a
-// cache, every invocation pays for an ObReferenceObjectByHandle plus
-// (for unnamed objects) an ObQueryNameString. With this cache, the
-// second-and-onwards lookup of the same handle in the same caller is a
-// single hash + compare.
-//
-// Direct-mapped 256-slot cache (one entry per bucket, hash collisions
-// just evict). Keyed by (CallerPid, HandleValue). Each entry stores
-// everything we ever pull from a handle:
-//   - ResolvedPid + ResolvedImage  (process / thread handles)
-//   - ObjectName                   (named objects: files, keys, sections, ...)
-//
-// Invalidation:
-//   - NtClose hook calls HandleCacheInvalidate(caller, handle).
-//   - ProcessNotify on exit calls HandleCacheInvalidateProcess(pid).
+// Sharded IRQL-Safe Handle Resolution Cache (16 shards x 256 buckets = 4096)
 // ===================================================================
+#define HANDLE_CACHE_SHARDS  16
 #define HANDLE_CACHE_BUCKETS 256
 #define HANDLE_CACHE_NAME_SZ 200
 
 typedef struct _HANDLE_CACHE_ENTRY {
     ULONG     CallerPid;
     ULONG_PTR HandleValue;
-    ULONG     ResolvedPid;                       // 0 if not a proc/thread handle
+    ULONG     ResolvedPid;
     UCHAR     ResolvedImage[MAX_IMAGE_NAME];
     UCHAR     ObjectName[HANDLE_CACHE_NAME_SZ];
     BOOLEAN   Valid;
 } HANDLE_CACHE_ENTRY;
 
-static HANDLE_CACHE_ENTRY g_HandleCache[HANDLE_CACHE_BUCKETS];
-static FAST_MUTEX g_HandleCacheLock;
+static HANDLE_CACHE_ENTRY g_HandleCache[HANDLE_CACHE_SHARDS][HANDLE_CACHE_BUCKETS];
+static EX_SPIN_LOCK       g_HandleCacheLocks[HANDLE_CACHE_SHARDS];
 
-static __forceinline ULONG HandleCacheHash(ULONG pid, ULONG_PTR handle) {
-    // Knuth multiplicative + drop low 4 bits (handles are pointer-aligned).
-    return (ULONG)((pid * 2654435761u) ^ (ULONG)(handle >> 4)) & (HANDLE_CACHE_BUCKETS - 1);
+static __forceinline ULONG HandleCacheShard(ULONG pid) {
+    return (pid >> 2) & (HANDLE_CACHE_SHARDS - 1);
+}
+
+static __forceinline ULONG HandleCacheBucket(ULONG pid, ULONG_PTR handle) {
+    return (ULONG)((pid * 2654435761u) ^ (ULONG)(handle >> 2)) & (HANDLE_CACHE_BUCKETS - 1);
 }
 
 static BOOLEAN HandleCacheLookup(ULONG pid, ULONG_PTR h,
-                                  PULONG outPid, PUCHAR outImage16,
-                                  PUCHAR outName, ULONG nameSize) {
+                                 PULONG outPid, PUCHAR outImage16,
+                                 PUCHAR outName, ULONG nameSize) {
     BOOLEAN hit = FALSE;
-    ExAcquireFastMutex(&g_HandleCacheLock);
-    ULONG slot = HandleCacheHash(pid, h);
-    HANDLE_CACHE_ENTRY* e = &g_HandleCache[slot];
+    ULONG shard = HandleCacheShard(pid);
+    ULONG slot  = HandleCacheBucket(pid, h);
+    KIRQL irql  = ExAcquireSpinLockShared(&g_HandleCacheLocks[shard]);
+    HANDLE_CACHE_ENTRY* e = &g_HandleCache[shard][slot];
     if (e->Valid && e->CallerPid == pid && e->HandleValue == h) {
         if (outPid) *outPid = e->ResolvedPid;
         if (outImage16) RtlCopyMemory(outImage16, e->ResolvedImage, MAX_IMAGE_NAME);
@@ -240,57 +356,52 @@ static BOOLEAN HandleCacheLookup(ULONG pid, ULONG_PTR h,
         }
         hit = TRUE;
     }
-    ExReleaseFastMutex(&g_HandleCacheLock);
+    ExReleaseSpinLockShared(&g_HandleCacheLocks[shard], irql);
     return hit;
 }
 
 static VOID HandleCacheStore(ULONG pid, ULONG_PTR h, ULONG resolvedPid,
                              const UCHAR* resolvedImage, const UCHAR* objectName) {
-    ExAcquireFastMutex(&g_HandleCacheLock);
-    ULONG slot = HandleCacheHash(pid, h);
-    HANDLE_CACHE_ENTRY* e = &g_HandleCache[slot];
-    e->CallerPid    = pid;
-    e->HandleValue  = h;
-    e->ResolvedPid  = resolvedPid;
+    ULONG shard = HandleCacheShard(pid);
+    ULONG slot  = HandleCacheBucket(pid, h);
+    KIRQL irql  = ExAcquireSpinLockExclusive(&g_HandleCacheLocks[shard]);
+    HANDLE_CACHE_ENTRY* e = &g_HandleCache[shard][slot];
+    e->CallerPid   = pid;
+    e->HandleValue = h;
+    e->ResolvedPid = resolvedPid;
     if (resolvedImage) RtlCopyMemory(e->ResolvedImage, resolvedImage, MAX_IMAGE_NAME);
     else RtlZeroMemory(e->ResolvedImage, MAX_IMAGE_NAME);
     if (objectName) {
         ULONG i = 0;
-        while (i < HANDLE_CACHE_NAME_SZ - 1 && objectName[i]) {
-            e->ObjectName[i] = objectName[i]; i++;
-        }
+        while (i < HANDLE_CACHE_NAME_SZ - 1 && objectName[i]) { e->ObjectName[i] = objectName[i]; i++; }
         e->ObjectName[i] = 0;
     } else {
         e->ObjectName[0] = 0;
     }
     e->Valid = TRUE;
-    ExReleaseFastMutex(&g_HandleCacheLock);
+    ExReleaseSpinLockExclusive(&g_HandleCacheLocks[shard], irql);
 }
 
 static VOID HandleCacheInvalidate(ULONG pid, ULONG_PTR h) {
-    ExAcquireFastMutex(&g_HandleCacheLock);
-    ULONG slot = HandleCacheHash(pid, h);
-    HANDLE_CACHE_ENTRY* e = &g_HandleCache[slot];
+    ULONG shard = HandleCacheShard(pid);
+    ULONG slot  = HandleCacheBucket(pid, h);
+    KIRQL irql  = ExAcquireSpinLockExclusive(&g_HandleCacheLocks[shard]);
+    HANDLE_CACHE_ENTRY* e = &g_HandleCache[shard][slot];
     if (e->Valid && e->CallerPid == pid && e->HandleValue == h) e->Valid = FALSE;
-    ExReleaseFastMutex(&g_HandleCacheLock);
+    ExReleaseSpinLockExclusive(&g_HandleCacheLocks[shard], irql);
 }
 
 static VOID HandleCacheInvalidateProcess(ULONG pid) {
     if (pid == 0) return;
-    ExAcquireFastMutex(&g_HandleCacheLock);
-    for (ULONG i = 0; i < HANDLE_CACHE_BUCKETS; i++)
-        if (g_HandleCache[i].Valid && g_HandleCache[i].CallerPid == pid)
-            g_HandleCache[i].Valid = FALSE;
-    ExReleaseFastMutex(&g_HandleCacheLock);
+    ULONG shard = HandleCacheShard(pid);
+    KIRQL irql  = ExAcquireSpinLockExclusive(&g_HandleCacheLocks[shard]);
+    for (ULONG i = 0; i < HANDLE_CACHE_BUCKETS; i++) {
+        if (g_HandleCache[shard][i].Valid && g_HandleCache[shard][i].CallerPid == pid)
+            g_HandleCache[shard][i].Valid = FALSE;
+    }
+    ExReleaseSpinLockExclusive(&g_HandleCacheLocks[shard], irql);
 }
 
-// Unified handle resolver. Fills any combination of {pid, image, name}
-// based on the handle's underlying object type. Cached.
-//   - process handle  -> outPid, outImage  (no name; processes have none)
-//   - thread handle   -> outPid, outImage  (owning process info)
-//   - named object    -> outName           (file path / key path / section name / ...)
-//
-// outPid / outImage / outName are independent — pass NULL if you don't want a field.
 static VOID ResolveHandleAll(HANDLE h, PULONG outPid, PUCHAR outImage16,
                              PUCHAR outName, ULONG nameSize) {
     if (outPid) *outPid = 0;
@@ -298,7 +409,6 @@ static VOID ResolveHandleAll(HANDLE h, PULONG outPid, PUCHAR outImage16,
     if (outName && nameSize > 0) outName[0] = 0;
     if (h == NULL) return;
 
-    // Pseudo-handles short-circuit to "self" without touching the cache.
     if (h == NtCurrentProcess() || h == NtCurrentThread()) {
         ULONG pid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
         if (outPid) *outPid = pid;
@@ -310,19 +420,13 @@ static VOID ResolveHandleAll(HANDLE h, PULONG outPid, PUCHAR outImage16,
     if (HandleCacheLookup(callerPid, (ULONG_PTR)h, outPid, outImage16, outName, nameSize))
         return;
 
-    // Cache miss: do the actual work. NULL ObjectType => any object type.
-    // Cache miss. Try typed lookups in order of likelihood for our hook
-    // surface (process > thread > anything-named). Letting the kernel do
-    // the type filter via ObReferenceObjectByHandle is more reliable than
-    // a post-hoc `ObGetObjectType == *PsProcessType` compare — those two
-    // pointers don't always match on some Windows kernel builds, which
-    // would silently leave resolvedPid==0 and poison the cache.
+    if (KeGetCurrentIrql() > APC_LEVEL) return;
+
     ULONG resolvedPid = 0;
     UCHAR resolvedImage[MAX_IMAGE_NAME] = { 0 };
     UCHAR objectName[HANDLE_CACHE_NAME_SZ] = { 0 };
     BOOLEAN resolved = FALSE;
 
-    // Pass 1: process handle.
     PEPROCESS ep = NULL;
     if (NT_SUCCESS(ObReferenceObjectByHandle(h, 0, *PsProcessType, KernelMode, (PVOID*)&ep, NULL))) {
         resolvedPid = (ULONG)(ULONG_PTR)PsGetProcessId(ep);
@@ -332,7 +436,6 @@ static VOID ResolveHandleAll(HANDLE h, PULONG outPid, PUCHAR outImage16,
         resolved = TRUE;
     }
 
-    // Pass 2: thread handle (the owning process is what we surface).
     if (!resolved) {
         PETHREAD et = NULL;
         if (NT_SUCCESS(ObReferenceObjectByHandle(h, 0, *PsThreadType, KernelMode, (PVOID*)&et, NULL))) {
@@ -347,13 +450,9 @@ static VOID ResolveHandleAll(HANDLE h, PULONG outPid, PUCHAR outImage16,
         }
     }
 
-    // Pass 3: any named object (file path, registry key, section name, ...).
     if (!resolved) {
         PVOID obj = NULL;
-        if (!NT_SUCCESS(ObReferenceObjectByHandle(h, 0, NULL, KernelMode, &obj, NULL))) {
-            // No type matched — bail without caching so the next event retries.
-            return;
-        }
+        if (!NT_SUCCESS(ObReferenceObjectByHandle(h, 0, NULL, KernelMode, &obj, NULL))) return;
         UCHAR rawBuf[1024];
         POBJECT_NAME_INFORMATION oni = (POBJECT_NAME_INFORMATION)rawBuf;
         ULONG returned = 0;
@@ -378,40 +477,27 @@ static VOID ResolveHandleAll(HANDLE h, PULONG outPid, PUCHAR outImage16,
     }
 }
 
-// Resolve a process HANDLE arg to {pid, image}. Cached.
 static ULONG ResolveProcHandleToPid(HANDLE h, PUCHAR outImage16) {
     ULONG pid = 0;
     ResolveHandleAll(h, &pid, outImage16, NULL, 0);
     return pid;
 }
 
-// Resolve a thread HANDLE arg to its owning {pid, image}. Cached.
 static ULONG ResolveThreadHandleToPid(HANDLE h, PUCHAR outImage16) {
     ULONG pid = 0;
     ResolveHandleAll(h, &pid, outImage16, NULL, 0);
     return pid;
 }
 
-// Resolve any HANDLE (file, registry key, section, mutex, event, ...) to
-// its kernel object name (e.g. \Device\HarddiskVolume3\..., \REGISTRY\...,
-// \BaseNamedObjects\...). Process / thread handles return empty here —
-// use Resolve{Proc,Thread}HandleToPid for those. Cached.
 static VOID ResolveHandleNameKernel(HANDLE h, PUCHAR outName, ULONG outSize) {
     ResolveHandleAll(h, NULL, NULL, outName, outSize);
 }
 
-// Convenience: write a resolved object name into the entry's DataPayload,
-// but ONLY if it's still empty — so hooks that already populate DataPayload
-// (NtOpenProcess -> ObjectName, NtLoadDriver -> service name, registry
-// callbacks -> key, minifilter -> file path) keep their content untouched.
 static VOID StampHandleName(HANDLE h, PUCHAR payload) {
     if (!payload || payload[0]) return;
     ResolveHandleNameKernel(h, payload, MAX_PAYLOAD);
 }
 
-// Copy a NUL-terminated ASCII string into an entry's DataPayload, truncating
-// if needed. Used by hooks that pre-resolve handle names before the original
-// syscall is invoked (e.g. NtClose, where the handle is dead post-call).
 static VOID CopyAsciiToPayload(PUCHAR dest, const UCHAR* src) {
     if (!dest || !src) return;
     ULONG i = 0;
@@ -420,69 +506,27 @@ static VOID CopyAsciiToPayload(PUCHAR dest, const UCHAR* src) {
 }
 
 // ===================================================================
-// Direct Syscall Detection
-//
-// ntdll.dll is loaded at the same base address in ALL user-mode processes
-// per boot session (ASLR randomizes once per boot).  When a syscall enters
-// the kernel, the user-mode RIP in the trap frame points to the instruction
-// after the SYSCALL instruction.  For normal calls through ntdll, this RIP
-// is within ntdll's address range.  For direct syscalls (where user code
-// executes SYSCALL directly without going through ntdll), the RIP is
-// outside ntdll.  We detect this by comparing the trap-frame RIP against
-// the cached ntdll range.
-//
-// The WDK declares PEB, KTHREAD, etc. as incomplete types, so we use
-// offset-based field access throughout.
+// Direct + Indirect Syscall Detection & User-Mode Stack Capture
 // ===================================================================
-
-// Offsets for x64 Windows 10+ (build 19045 validated).
-// PEB.Ldr                          = 0x18
-// PEB_LDR_DATA.InMemoryOrderModuleList = 0x20
-// LDR_DATA_TABLE_ENTRY layout (x64):
-//   +0x00  InLoadOrderLinks
-//   +0x10  InMemoryOrderLinks     ← LIST_ENTRY we walk
-//   +0x20  InInitializationOrderLinks
-//   +0x30  DllBase                (PVOID)
-//   +0x38  EntryPoint             (PVOID)
-//   +0x40  SizeOfImage            (ULONG)
-//   +0x48  FullDllName            (UNICODE_STRING, 16 bytes)
-//   +0x58  BaseDllName            (UNICODE_STRING, 16 bytes)
-#define PEB_LDR_OFFSET             0x18
-// In PEB_LDR_DATA, InMemoryOrderModuleList list head is at 0x20.
-#define LDR_INMEMORDER_OFFSET      0x20
-// In LDR_DATA_TABLE_ENTRY, the InMemoryOrderLinks field (the link that
-// participates in the InMemoryOrderModuleList chain) sits at 0x10 — NOT
-// 0x20 (which is InInitializationOrderLinks). Subtract this when going
-// from a chain pointer back to the table entry base.
-#define LDR_INMEMORDER_FIELD_OFFSET 0x10
-#define LDR_MOD_DLLBASE_OFFSET     0x30
-#define LDR_MOD_SIZE_OFFSET        0x40
-#define LDR_MOD_BASEDLLNAME_OFFSET 0x58
-// KTHREAD.TrapFrame on x64 Windows 10+
-#define KTHREAD_TRAPFRAME_OFFSET    0x80
-
-// Resolve ntdll.dll's user-mode base address and size by walking the PEB
-// of the current process.  Must be called at PASSIVE_LEVEL from a user-mode
-// process context (guaranteed inside SSDT hook callbacks for tracked PIDs).
 static VOID ResolveNtdllRange(VOID) {
-    if (g_NtdllBase != 0) return;  // Already resolved
+    if (g_NtdllBase != 0) return;
+    if (KeGetCurrentIrql() > APC_LEVEL) return;
     PEPROCESS ep = PsGetCurrentProcess();
+    PVOID peb = PsGetProcessPeb(ep);
+    if (!peb) return;
     KAPC_STATE apcState;
     KeStackAttachProcess(ep, &apcState);
     __try {
-        PVOID peb = PsGetProcessPeb(ep);
-        if (!peb) goto detach;
-        PVOID ldr = *(PVOID*)((PUCHAR)peb + PEB_LDR_OFFSET);
+        PVOID ldr = *(PVOID*)((PUCHAR)peb + g_OffPebLdr);
         if (!ldr) goto detach;
-        PLIST_ENTRY head = (PLIST_ENTRY)((PUCHAR)ldr + LDR_INMEMORDER_OFFSET);
+        PLIST_ENTRY head = (PLIST_ENTRY)((PUCHAR)ldr + g_OffLdrInMemOrder);
         PLIST_ENTRY curr = head->Flink;
-        while (curr != head) {
-            // curr points to InMemoryOrderLinks inside the LDR entry (offset
-            // 0x10 within LDR_DATA_TABLE_ENTRY). Subtract to recover the entry.
-            PUCHAR mod = (PUCHAR)curr - LDR_INMEMORDER_FIELD_OFFSET;
-            PVOID dllBase = *(PVOID*)(mod + LDR_MOD_DLLBASE_OFFSET);
-            ULONG  sizeOfImage = *(ULONG*)(mod + LDR_MOD_SIZE_OFFSET);
-            UNICODE_STRING baseName = *(PUNICODE_STRING)(mod + LDR_MOD_BASEDLLNAME_OFFSET);
+        ULONG safety = 0;
+        while (curr != head && safety++ < 256) {
+            PUCHAR mod = (PUCHAR)curr - g_OffLdrInMemField;
+            PVOID dllBase = *(PVOID*)(mod + g_OffLdrDllBase);
+            ULONG sizeOfImage = *(ULONG*)(mod + g_OffLdrSize);
+            UNICODE_STRING baseName = *(PUNICODE_STRING)(mod + g_OffLdrBaseName);
             if (baseName.Buffer && baseName.Length > 0) {
                 UNICODE_STRING ntdllName;
                 RtlInitUnicodeString(&ntdllName, L"ntdll.dll");
@@ -501,65 +545,228 @@ detach:
     KeUnstackDetachProcess(&apcState);
 }
 
-// Returns TRUE if the current syscall was invoked via a direct syscall
-// instruction (user-mode RIP outside ntdll.dll).  Returns FALSE for
-// normal ntdll-mediated calls, or if ntdll range is not yet resolved.
 static BOOLEAN IsDirectSyscall(VOID) {
-    if (g_NtdllBase == 0) return FALSE;  // ntdll range not yet resolved
-    // KTHREAD (Tcb) is at offset 0 of ETHREAD.  TrapFrame pointer is at
-    // KTHREAD_TRAPFRAME_OFFSET within KTHREAD.  The WDK declares _KTHREAD
-    // as incomplete so we access via raw offset.
-    PKTRAP_FRAME trapFrame = *(PKTRAP_FRAME*)((PUCHAR)PsGetCurrentThread() + KTHREAD_TRAPFRAME_OFFSET);
-    if (!trapFrame) return FALSE;
-    ULONG64 userRip = 0;
-    __try {
-        userRip = trapFrame->Rip;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return FALSE;
-    }
+    if (g_NtdllBase == 0 || ExGetPreviousMode() != UserMode) return FALSE;
+    PKTRAP_FRAME trapFrame = *(PKTRAP_FRAME*)((PUCHAR)PsGetCurrentThread() + g_OffKthreadTrapFrame);
+    if (!trapFrame || !MmIsAddressValid(trapFrame)) return FALSE;
+    ULONG64 userRip = trapFrame->Rip;
     if (userRip == 0) return FALSE;
-    // Direct syscall: user RIP is OUTSIDE ntdll's range
     return (userRip < g_NtdllBase || userRip >= g_NtdllBase + g_NtdllSize);
 }
 
+// Inspect trapFrame->Rip and user stack:
+//   1. UserRip outside ntdll -> SSN_FLAG_DIRECT_SYSCALL.
+//   2. UserRip inside ntdll, but the stub's `4C 8B D1 B8 <stubSsn>` before
+//      UserRip has stubSsn != actualSsn -> SSN_FLAG_INDIRECT_SYSCALL (e.g.
+//      malware jumping to another Nt*'s `syscall; ret` gadget!).
+//   3. On high-signal hooks (or when Policy.CaptureStackTraces==1), capture
+//      up to MAX_STACK_FRAMES plausible user return addresses from trapFrame->Rsp.
+static VOID AnalyzeUserCallAndStack(PSYSCALL_LOG_ENTRY entry, ULONG actualSsn,
+                                    BOOLEAN captureStack, PULONG extraFlags) {
+    if (!entry || ExGetPreviousMode() != UserMode) return;
+    PKTRAP_FRAME trapFrame = *(PKTRAP_FRAME*)((PUCHAR)PsGetCurrentThread() + g_OffKthreadTrapFrame);
+    if (!trapFrame || !MmIsAddressValid(trapFrame)) return;
+
+    ULONG64 userRip = trapFrame->Rip;
+    ULONG64 userRsp = trapFrame->Rsp;
+    entry->UserRip = userRip;
+
+    if (g_NtdllBase != 0 && userRip != 0) {
+        if (userRip < g_NtdllBase || userRip >= g_NtdllBase + g_NtdllSize) {
+            *extraFlags |= SSN_FLAG_DIRECT_SYSCALL;
+        } else if (actualSsn > 0 && actualSsn < 0x1000 && userRip >= g_NtdllBase + 24) {
+            // Indirect syscall check: inspect 24 bytes preceding userRip in ntdll.
+            UCHAR stubBytes[24];
+            if (SafeCopyFromUser(stubBytes, (PVOID)(userRip - 24), sizeof(stubBytes))) {
+                for (LONG off = 0; off <= 16; off++) {
+                    if (stubBytes[off] == 0x4C && stubBytes[off + 1] == 0x8B &&
+                        stubBytes[off + 2] == 0xD1 && stubBytes[off + 3] == 0xB8) {
+                        ULONG stubSsn = *(ULONG*)(stubBytes + off + 4);
+                        if (stubSsn < 0x1000 && stubSsn != actualSsn) {
+                            *extraFlags |= SSN_FLAG_INDIRECT_SYSCALL;
+                            entry->EntryFlags |= ENTRY_FLAG_INDIRECT_SYSCALL;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    PSYSCALL_LOG_BUFFER lb = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    if ((captureStack || (lb && lb->Policy.CaptureStackTraces)) &&
+        userRsp > 0x10000 && userRsp < 0x7FFFFFFF0000ULL) {
+        ULONG64 stackWords[48];
+        if (SafeCopyFromUser(stackWords, (PVOID)userRsp, sizeof(stackWords))) {
+            UCHAR depth = 0;
+            // Frame 0 is the immediate return address pushed by `call NtXxx`.
+            if (stackWords[0] > 0x10000 && stackWords[0] < 0x7FFFFFFFFFFFULL) {
+                entry->StackFrames[depth++] = stackWords[0];
+            }
+            for (ULONG i = 1; i < 48 && depth < MAX_STACK_FRAMES; i++) {
+                ULONG64 v = stackWords[i];
+                // Heuristic: plausible user-mode code pointers (skip obvious small ints / stack ptrs).
+                if (v > 0x10000 && v < 0x7FFFFFFFFFFFULL &&
+                    (v < userRsp - 0x40000 || v > userRsp + 0x40000)) {
+                    // Prefer frames outside ntdll after frame 0 to surface the real caller.
+                    if (g_NtdllBase != 0 && v >= g_NtdllBase && v < g_NtdllBase + g_NtdllSize) continue;
+                    // Avoid adjacent duplicates
+                    if (depth > 0 && entry->StackFrames[depth - 1] == v) continue;
+                    entry->StackFrames[depth++] = v;
+                }
+            }
+            entry->StackDepth = depth;
+        }
+    }
+}
+
 // ===================================================================
-// Dynamic Process Tree Engine
+// Lock-Protected Dynamic Process Tree Engine + Early-Bird Injection Signal
 // ===================================================================
+static EX_SPIN_LOCK g_TrackedPidLock = 0;
+
 BOOLEAN IsTrackedPid(ULONG Pid) {
     if (!g_RingBuffer || Pid == 0) return FALSE;
     PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-    for (LONG i = 0; i < logBuf->PidCount && i < MAX_TRACKED_PIDS; i++) {
-        if (logBuf->TrackedPids[i] == Pid) return TRUE;
+    BOOLEAN found = FALSE;
+    KIRQL irql = ExAcquireSpinLockShared(&g_TrackedPidLock);
+    LONG cnt = logBuf->PidCount;
+    if (cnt > MAX_TRACKED_PIDS) cnt = MAX_TRACKED_PIDS;
+    for (LONG i = 0; i < cnt; i++) {
+        if (logBuf->TrackedPids[i] == Pid) { found = TRUE; break; }
     }
-    return FALSE;
+    ExReleaseSpinLockShared(&g_TrackedPidLock, irql);
+    return found;
 }
 
 VOID AddTrackedPid(ULONG Pid) {
-    if (!g_RingBuffer || Pid == 0 || IsTrackedPid(Pid)) return;
+    if (!g_RingBuffer || Pid == 0) return;
     PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-    LONG idx = InterlockedIncrement(&logBuf->PidCount) - 1;
-    MemoryBarrier();
-    if (idx < MAX_TRACKED_PIDS) logBuf->TrackedPids[idx] = Pid;
-    else InterlockedDecrement(&logBuf->PidCount);
+    BOOLEAN added = FALSE;
+    KIRQL irql = ExAcquireSpinLockExclusive(&g_TrackedPidLock);
+    LONG cnt = logBuf->PidCount;
+    if (cnt > MAX_TRACKED_PIDS) cnt = MAX_TRACKED_PIDS;
+    BOOLEAN exists = FALSE;
+    for (LONG i = 0; i < cnt; i++) {
+        if (logBuf->TrackedPids[i] == Pid) { exists = TRUE; break; }
+    }
+    if (!exists && cnt < MAX_TRACKED_PIDS) {
+        logBuf->TrackedPids[cnt] = Pid;
+        MemoryBarrier();
+        logBuf->PidCount = cnt + 1;
+        added = TRUE;
+    }
+    ExReleaseSpinLockExclusive(&g_TrackedPidLock, irql);
+
+    // Wake reader's injector immediately when a new tracked PID appears.
+    if (added && g_InjectEvent && logBuf->EarlyInjectEnabled && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+        KeSetEvent(g_InjectEvent, IO_NO_INCREMENT, FALSE);
+    }
 }
 
 VOID RemoveTrackedPid(ULONG Pid) {
     if (!g_RingBuffer || Pid == 0) return;
     PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-    for (LONG i = 0; i < logBuf->PidCount && i < MAX_TRACKED_PIDS; i++) {
+    KIRQL irql = ExAcquireSpinLockExclusive(&g_TrackedPidLock);
+    LONG cnt = logBuf->PidCount;
+    if (cnt > MAX_TRACKED_PIDS) cnt = MAX_TRACKED_PIDS;
+    for (LONG i = 0; i < cnt; i++) {
         if (logBuf->TrackedPids[i] == Pid) {
-            // Swap-and-decrement: replace the removed slot with the last
-            // valid entry, then shrink PidCount.  This avoids leaving holes
-            // and prevents PidCount from growing without bound.
-            LONG lastIdx = logBuf->PidCount - 1;
-            if (i < lastIdx)
-                logBuf->TrackedPids[i] = logBuf->TrackedPids[lastIdx];
+            LONG lastIdx = cnt - 1;
+            if (i < lastIdx) logBuf->TrackedPids[i] = logBuf->TrackedPids[lastIdx];
             logBuf->TrackedPids[lastIdx] = 0;
             MemoryBarrier();
-            InterlockedDecrement(&logBuf->PidCount);
+            logBuf->PidCount = lastIdx;
             break;
         }
     }
+    ExReleaseSpinLockExclusive(&g_TrackedPidLock, irql);
+}
+
+// ===================================================================
+// Kernel-Side Policy Gate + Per-CPU Lock-Free Ring Claim/Commit
+// ===================================================================
+static BOOLEAN NangaStrEqualsCI(const UCHAR* a, const UCHAR* b) {
+    for (ULONG i = 0; i < MAX_IMAGE_NAME; i++) {
+        CHAR ca = (CHAR)a[i], cb = (CHAR)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (CHAR)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (CHAR)(cb + 32);
+        if (ca != cb) return FALSE;
+        if (ca == 0) return TRUE;
+    }
+    return TRUE;
+}
+
+static BOOLEAN NangaIsExcludedImage(PSYSCALL_LOG_BUFFER logBuf, const UCHAR* image16) {
+    if (!logBuf || !image16 || !image16[0]) return FALSE;
+    LONG cnt = logBuf->Policy.ExcludedImageCount;
+    if (cnt <= 0) return FALSE;
+    if (cnt > MAX_EXCLUDED_IMAGES) cnt = MAX_EXCLUDED_IMAGES;
+    for (LONG i = 0; i < cnt; i++) {
+        if (logBuf->Policy.ExcludedImages[i][0] &&
+            NangaStrEqualsCI(image16, logBuf->Policy.ExcludedImages[i])) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static BOOLEAN NangaShouldLog(PSYSCALL_LOG_BUFFER logBuf, ULONG catBit, ULONG callerPid,
+                              BOOLEAN isNoisyQuery, PULONG outPpid, PUCHAR outImage16,
+                              PBOOLEAN outWow64) {
+    if (!logBuf || !logBuf->CaptureEnabled) return FALSE;
+    if (!(logBuf->Policy.CategoryMask & catBit)) return FALSE;
+    ULONG inj = logBuf->InjectorPid;
+    if (inj && callerPid == inj) return FALSE;
+    if (logBuf->Policy.FilterMode == NANGA_FILTER_TARGETED_ONLY) {
+        if (!IsTrackedPid(callerPid)) return FALSE;
+    } else if (isNoisyQuery && logBuf->Policy.DropNoisyQueries) {
+        if (!IsTrackedPid(callerPid)) return FALSE;
+    }
+    ResolvePidInfoEx(callerPid, outPpid, outImage16, outWow64);
+    if (NangaIsExcludedImage(logBuf, outImage16)) return FALSE;
+    return TRUE;
+}
+
+static PSYSCALL_LOG_ENTRY NangaClaimEntry(PSYSCALL_LOG_BUFFER logBuf, ULONG callerPid,
+                                          ULONG ppid, const UCHAR* image16, PULONG outSeq) {
+    ULONG cpu = KeGetCurrentProcessorNumberEx(NULL) & (RING_CPU_LANES - 1);
+    PCPU_RING_BUFFER lane = &logBuf->Lanes[cpu];
+    LONG rawIdx = InterlockedIncrement(&lane->WriteIndex) - 1;
+    ULONG slot = (ULONG)rawIdx & (PER_CPU_RING_SIZE - 1);
+    PSYSCALL_LOG_ENTRY e = &lane->Entries[slot];
+
+    e->Sequence = 0;
+    MemoryBarrier();
+
+    LARGE_INTEGER ts;
+    KeQuerySystemTimePrecise(&ts);
+    e->Timestamp       = ts;
+    e->ProcessId       = callerPid;
+    e->ParentProcessId = ppid;
+    e->ThreadId        = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
+    e->TargetProcessId = 0;
+    e->SSN             = 0;
+    if (image16) RtlCopyMemory(e->ImageName, image16, MAX_IMAGE_NAME);
+    else RtlZeroMemory(e->ImageName, MAX_IMAGE_NAME);
+    RtlZeroMemory(e->TargetImageName, MAX_IMAGE_NAME);
+    e->Param1 = e->Param2 = e->Param3 = e->Param4 = 0;
+    e->Param5 = e->Param6 = e->Param7 = e->Param8 = 0;
+    e->UserRip        = 0;
+    e->StackDepth     = 0;
+    e->EntryFlags     = 0;
+    e->WrittenDataLen = 0;
+    e->DataPayload[0] = 0;
+    RtlZeroMemory(&e->Returns, sizeof(SYSCALL_RETURNS));
+
+    *outSeq = (ULONG)rawIdx + 1;
+    return e;
+}
+
+static __forceinline VOID NangaCommitEntry(PSYSCALL_LOG_ENTRY e, ULONG ssn, ULONG seq) {
+    e->SSN = ssn;
+    MemoryBarrier();
+    e->Sequence = seq;
 }
 
 // ===================================================================
@@ -567,77 +774,20 @@ VOID RemoveTrackedPid(ULONG Pid) {
 // ===================================================================
 #define DEFINE_HOOK_GLOBALS(name) ULONG g_SSN_##name = 0; LONG g_OrigEnt_##name = 0; PVOID g_OrigAddr_##name = NULL; PVOID g_Cave_##name = NULL;
 
-// Read a SSN override DWORD from
-//   HKLM\SYSTEM\CurrentControlSet\Services\Nanga_Core\Parameters\Ssns\<valueName>
-// Returns 0 (no override) if the key/value doesn't exist or is invalid.
-// `valueName` is the Zw* name we already pass to GetSyscallNumber so users
-// can grep the install macros to know what to populate.  Bounds-checked
-// (< 0x1000) so a stale or fat-fingered registry value can't install a
-// hook on a wild SSN.
 static ULONG ReadSsnOverride(PCWSTR valueName) {
-    if (g_RegistryPath.Length == 0 || !valueName) return 0;
-
-    static const WCHAR kSuffix[] = L"\\Parameters\\Ssns";
-    USHORT baseChars   = g_RegistryPath.Length / sizeof(WCHAR);
-    USHORT suffixChars = (USHORT)(sizeof(kSuffix) / sizeof(WCHAR) - 1);  // exclude NUL
-    if ((SIZE_T)baseChars + suffixChars >= NANGA_REGPATH_MAX) return 0;
-
-    WCHAR fullPath[NANGA_REGPATH_MAX];
-    RtlCopyMemory(fullPath, g_RegistryPath.Buffer, g_RegistryPath.Length);
-    RtlCopyMemory(fullPath + baseChars, kSuffix, suffixChars * sizeof(WCHAR));
-
-    UNICODE_STRING keyPath;
-    keyPath.Buffer        = fullPath;
-    keyPath.Length        = (USHORT)((baseChars + suffixChars) * sizeof(WCHAR));
-    keyPath.MaximumLength = sizeof(fullPath);
-
-    OBJECT_ATTRIBUTES oa;
-    InitializeObjectAttributes(&oa, &keyPath,
-        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
-
-    HANDLE hKey = NULL;
-    if (!NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ, &oa))) return 0;
-
-    UNICODE_STRING valueNameUS;
-    RtlInitUnicodeString(&valueNameUS, valueName);
-
-    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
-    ULONG resultLen = 0;
-    NTSTATUS s = ZwQueryValueKey(hKey, &valueNameUS,
-        KeyValuePartialInformation, buf, sizeof(buf), &resultLen);
-
-    ULONG ssn = 0;
-    if (NT_SUCCESS(s)) {
-        PKEY_VALUE_PARTIAL_INFORMATION pInfo = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
-        if (pInfo->Type == REG_DWORD && pInfo->DataLength == sizeof(ULONG)) {
-            ULONG raw = *(ULONG*)pInfo->Data;
-            if (raw > 0 && raw < 0x1000) ssn = raw;  // sanity bound
-        }
+    ULONG raw = ReadRegDwordParam(L"\\Parameters\\Ssns", valueName, 0);
+    if (raw > 0 && raw < 0x1000) {
+        DbgPrint("[SyscallLogger] reg-override SSN(%ws) = 0x%X\n", valueName, raw);
+        return raw;
     }
-
-    ZwClose(hKey);
-    if (ssn) DbgPrint("[SyscallLogger] reg-override SSN(%ws) = 0x%X\n", valueName, ssn);
-    return ssn;
+    return 0;
 }
 
-// Resolve via (1) registry override, then (2) ntoskrnl's Zw* export.
-// Registry wins so an admin can patch a stale or wrong SSN at runtime
-// without recompiling — drop a DWORD under Parameters\Ssns and reload.
 #define INSTALL_HOOK(name, funcString) \
     g_SSN_##name = ReadSsnOverride(funcString); \
     if (!g_SSN_##name) g_SSN_##name = GetSyscallNumber(funcString); \
     if (g_SSN_##name) InstallSSDTHook(g_SSN_##name, &Hooked##name, &g_OrigEnt_##name, &g_OrigAddr_##name, &g_Cave_##name);
 
-// Resolve via (1) registry override, then (2) user-mode ntdll, then (3) ntoskrnl.
-//
-// Why ntdll precedes ntoskrnl when no override exists: every NtXxx user-mode
-// stub in ntdll has the same stable syscall-stub layout ("mov r10, rcx" then
-// "mov eax, SSN" then "syscall") on every supported Windows build.  The
-// ntoskrnl Zw* exports are far less stable — on Win11 24H2 (build 26100)
-// ZwReadVirtualMemory and ZwWriteVirtualMemory are exported as `E9 rel32`
-// jmp thunks, not syscall stubs.  Putting ntoskrnl first silently
-// mis-resolved those two SSNs to whatever B8 byte the disasm happened to
-// land on past the jmp.  See ReadSsnOverride() above for the registry path.
 #define INSTALL_HOOK_UM(name, kernelString, ntdllString) \
     g_SSN_##name = ReadSsnOverride(kernelString); \
     if (!g_SSN_##name) g_SSN_##name = GetSyscallNumberFromNtdll(ntdllString); \
@@ -656,23 +806,13 @@ DEFINE_HOOK_GLOBALS(NtOpenThreadToken) DEFINE_HOOK_GLOBALS(NtOpenThreadTokenEx) 
 DEFINE_HOOK_GLOBALS(NtQueryInfoProcess) DEFINE_HOOK_GLOBALS(NtSetInfoThread) DEFINE_HOOK_GLOBALS(NtQueryInfoThread)
 DEFINE_HOOK_GLOBALS(NtClose) DEFINE_HOOK_GLOBALS(NtDelayExecution) DEFINE_HOOK_GLOBALS(NtCreateThreadEx)
 DEFINE_HOOK_GLOBALS(NtCreateSection) DEFINE_HOOK_GLOBALS(NtOpenSection) DEFINE_HOOK_GLOBALS(NtCreateProcessEx)
-// NtCreateUserProcess is the syscall every modern CreateProcessA/W actually
-// invokes. We add it as a redundant capture point for command lines when the
-// PsSetCreateProcessNotifyRoutineEx path is unavailable (driver not built
-// with /INTEGRITYCHECK) — the RTL_USER_PROCESS_PARAMETERS pointer the caller
-// passes us has ImagePathName at +0x60 and CommandLine at +0x70 (stable
-// Win10/11 x64 layout) which we stamp into DataPayload.
 DEFINE_HOOK_GLOBALS(NtCreateUserProcess)
 DEFINE_HOOK_GLOBALS(NtAddAtom) DEFINE_HOOK_GLOBALS(NtQueryInfoAtom) DEFINE_HOOK_GLOBALS(NtOpenThread)
-
-// Token / privilege manipulation
 DEFINE_HOOK_GLOBALS(NtAdjustPrivToken) DEFINE_HOOK_GLOBALS(NtImpersonateAnonToken)
 DEFINE_HOOK_GLOBALS(NtFilterToken) DEFINE_HOOK_GLOBALS(NtSetInfoToken)
-// ALPC / legacy LPC / named pipe — C2 channel telemetry
 DEFINE_HOOK_GLOBALS(NtAlpcConnect) DEFINE_HOOK_GLOBALS(NtSecureConnect)
 DEFINE_HOOK_GLOBALS(NtAlpcSendRecv) DEFINE_HOOK_GLOBALS(NtCreateNamedPipe)
 DEFINE_HOOK_GLOBALS(NtCreateWaitPort) DEFINE_HOOK_GLOBALS(NtReplyWaitRecvPort)
-// System info / debug / hard error / symlink / job
 DEFINE_HOOK_GLOBALS(NtSetSysInfo) DEFINE_HOOK_GLOBALS(NtSysDebugCtl)
 DEFINE_HOOK_GLOBALS(NtRaiseHardErr) DEFINE_HOOK_GLOBALS(NtCreateSymLink)
 DEFINE_HOOK_GLOBALS(NtAssignJob) DEFINE_HOOK_GLOBALS(NtCreateTxn)
@@ -716,16 +856,13 @@ typedef NTSTATUS (*NtCreateUserProcess_t)(PHANDLE, PHANDLE, ACCESS_MASK, ACCESS_
 typedef NTSTATUS (*NtAddAtom_t)(PWSTR, ULONG, PRTL_ATOM);
 typedef NTSTATUS (*NtQueryInformationAtom_t)(RTL_ATOM, ULONG, PVOID, ULONG, PULONG);
 typedef NTSTATUS (*NtOpenThread_t)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PCLIENT_ID);
-
-// Token / privilege
-typedef NTSTATUS (*NtAdjustPrivilegesToken_t)(HANDLE, BOOLEAN, PVOID /*PTOKEN_PRIVILEGES*/, ULONG, PVOID, PULONG);
-typedef NTSTATUS (*NtImpersonateAnonymousToken_t)(HANDLE /*ThreadHandle*/);
+typedef NTSTATUS (*NtAdjustPrivilegesToken_t)(HANDLE, BOOLEAN, PVOID, ULONG, PVOID, PULONG);
+typedef NTSTATUS (*NtImpersonateAnonymousToken_t)(HANDLE);
 typedef NTSTATUS (*NtFilterToken_t)(HANDLE, ULONG, PVOID, PVOID, PVOID, PHANDLE);
 typedef NTSTATUS (*NtSetInformationToken_t)(HANDLE, ULONG, PVOID, ULONG);
-// ALPC / LPC / pipe — opaque struct pointers kept as PVOID; we don't deref them
 typedef NTSTATUS (*NtAlpcConnectPort_t)(PHANDLE, PUNICODE_STRING, POBJECT_ATTRIBUTES,
-                                       PVOID, ULONG, PVOID, PVOID, PSIZE_T,
-                                       PVOID, PVOID, PLARGE_INTEGER);
+                                        PVOID, ULONG, PVOID, PVOID, PSIZE_T,
+                                        PVOID, PVOID, PLARGE_INTEGER);
 typedef NTSTATUS (*NtSecureConnectPort_t)(PHANDLE, PUNICODE_STRING, PVOID, PVOID,
                                           PVOID, PVOID, PULONG, PVOID, PULONG);
 typedef NTSTATUS (*NtAlpcSendWaitReceivePort_t)(HANDLE, ULONG, PVOID, PVOID, PVOID,
@@ -735,99 +872,73 @@ typedef NTSTATUS (*NtCreateNamedPipeFile_t)(PHANDLE, ULONG, POBJECT_ATTRIBUTES,
                                             ULONG, ULONG, ULONG, ULONG, ULONG, PLARGE_INTEGER);
 typedef NTSTATUS (*NtCreateWaitablePort_t)(PHANDLE, POBJECT_ATTRIBUTES, ULONG, ULONG, ULONG);
 typedef NTSTATUS (*NtReplyWaitReceivePort_t)(HANDLE, PVOID*, PVOID, PVOID);
-// System / debug / error / symlink / job / transaction
 typedef NTSTATUS (*NtSetSystemInformation_t)(ULONG, PVOID, ULONG);
 typedef NTSTATUS (*NtSystemDebugControl_t)(ULONG, PVOID, ULONG, PVOID, ULONG, PULONG);
 typedef NTSTATUS (*NtRaiseHardError_t)(NTSTATUS, ULONG, ULONG, PULONG_PTR, ULONG, PULONG);
 typedef NTSTATUS (*NtCreateSymbolicLinkObject_t)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PUNICODE_STRING);
 typedef NTSTATUS (*NtAssignProcessToJobObject_t)(HANDLE, HANDLE);
-typedef NTSTATUS (*NtCreateTransaction_t)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PVOID /*Uow GUID*/, HANDLE,
+typedef NTSTATUS (*NtCreateTransaction_t)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PVOID, HANDLE,
                                           ULONG, ULONG, ULONG, PLARGE_INTEGER, PUNICODE_STRING);
 
-// Win32k syscall function types (shadow SSDT)
 typedef LONG_PTR (*NtUserSetWindowLongPtr_t)(HWND, int, LONG_PTR);
 typedef BOOL     (*NtUserSetProp_t)(HWND, ATOM, HANDLE);
 typedef LRESULT  (*NtUserSendMessage_t)(HWND, UINT, WPARAM, LPARAM);
 typedef BOOL     (*NtUserPostMessage_t)(HWND, UINT, WPARAM, LPARAM);
 typedef LRESULT  (*NtUserMessageCall_t)(HWND, UINT, WPARAM, LPARAM, ULONG_PTR, ULONG_PTR);
 
-// ===================================================================
-// Universal Logging Macros (Fixed Return Types)
-// ===================================================================
-#define LOG_EVENT_START \
-    if (!g_RingBuffer) return status; \
-    if (!((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) return status; \
-    { ULONG _inj = ((PSYSCALL_LOG_BUFFER)g_RingBuffer)->InjectorPid; \
-      if (_inj && (ULONG)(ULONG_PTR)PsGetCurrentProcessId() == _inj) return status; } \
-    if (g_NtdllBase == 0) ResolveNtdllRange(); \
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer; \
-    __try { \
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1; \
-        index &= (RING_BUFFER_SIZE - 1); \
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY)); \
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp); \
-        logBuf->Entries[index].ProcessId = (ULONG)(ULONG_PTR)PsGetCurrentProcessId(); \
-        logBuf->Entries[index].ThreadId = (ULONG)(ULONG_PTR)PsGetCurrentThreadId(); \
-        ResolvePidInfo(logBuf->Entries[index].ProcessId, &logBuf->Entries[index].ParentProcessId, logBuf->Entries[index].ImageName);
-
-// Extra SSN flag bits computed at commit time (driver_audit.c: origin flag
-// for kernel Zw callers resolved to the audited driver's image). Declared
-// here because hooks above the driver_audit.c include expand this.
 ULONG DaComputeOriginFlags(VOID);
 
-#define LOG_EVENT_END_EX(SsnId, ExtraFlags) \
-        logBuf->Entries[index].Returns.ResultStatus = (ULONG64)status; \
-        { ULONG _ssn_flags = (ULONG)((SsnId) | (ExtraFlags)); if (IsDirectSyscall()) _ssn_flags |= SSN_FLAG_DIRECT_SYSCALL; \
-        MemoryBarrier(); \
-        logBuf->Entries[index].SSN = _ssn_flags; } \
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+// ===================================================================
+// Universal Block-Scoped Logging Macros (No Hidden Returns!)
+// ===================================================================
+#define LOG_EVENT_START_EX(CatBit, IsNoisy) \
+    { \
+        PSYSCALL_LOG_BUFFER _lb = (PSYSCALL_LOG_BUFFER)g_RingBuffer; \
+        ULONG _callerPid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId(); \
+        ULONG _ppid = 0; UCHAR _img[MAX_IMAGE_NAME]; BOOLEAN _isWow64 = FALSE; \
+        if (NangaShouldLog(_lb, (CatBit), _callerPid, (IsNoisy), &_ppid, _img, &_isWow64)) { \
+            if (g_NtdllBase == 0) ResolveNtdllRange(); \
+            ULONG _seq = 0; \
+            PSYSCALL_LOG_ENTRY entry = NangaClaimEntry(_lb, _callerPid, _ppid, _img, &_seq); \
+            if (entry) { \
+                __try {
 
-#define LOG_EVENT_END(SsnId) LOG_EVENT_END_EX(SsnId, DaComputeOriginFlags())
+#define LOG_EVENT_END(SsnId, CaptureStack) \
+                    entry->Returns.ResultStatus = (ULONG64)status; \
+                    { \
+                        ULONG _extra = DaComputeOriginFlags(); \
+                        if (_isWow64) { _extra |= SSN_FLAG_WOW64; entry->EntryFlags |= ENTRY_FLAG_WOW64; } \
+                        AnalyzeUserCallAndStack(entry, (ULONG)(SsnId), (CaptureStack), &_extra); \
+                        NangaCommitEntry(entry, (ULONG)(SsnId) | _extra, _seq); \
+                    } \
+                } __except (EXCEPTION_EXECUTE_HANDLER) { \
+                    NangaCommitEntry(entry, (ULONG)(SsnId), _seq); \
+                } \
+            } \
+        } \
+    }
 
-#define LOG_CB_START_STATUS \
-    if (!g_RingBuffer) return STATUS_SUCCESS; \
-    { ULONG _inj = ((PSYSCALL_LOG_BUFFER)g_RingBuffer)->InjectorPid; \
-      if (_inj && (ULONG)(ULONG_PTR)PsGetCurrentProcessId() == _inj) return STATUS_SUCCESS; } \
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer; \
-    __try { \
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1; \
-        index &= (RING_BUFFER_SIZE - 1); \
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY)); \
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp); \
-        logBuf->Entries[index].ProcessId = (ULONG)(ULONG_PTR)PsGetCurrentProcessId(); \
-        logBuf->Entries[index].ThreadId = (ULONG)(ULONG_PTR)PsGetCurrentThreadId(); \
-        ResolvePidInfo(logBuf->Entries[index].ProcessId, &logBuf->Entries[index].ParentProcessId, logBuf->Entries[index].ImageName);
-
-#define LOG_CB_START_VOID \
-    if (!g_RingBuffer) return; \
-    { ULONG _inj = ((PSYSCALL_LOG_BUFFER)g_RingBuffer)->InjectorPid; \
-      if (_inj && (ULONG)(ULONG_PTR)PsGetCurrentProcessId() == _inj) return; } \
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer; \
-    __try { \
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1; \
-        index &= (RING_BUFFER_SIZE - 1); \
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY)); \
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp); \
-        logBuf->Entries[index].ProcessId = (ULONG)(ULONG_PTR)PsGetCurrentProcessId(); \
-        logBuf->Entries[index].ThreadId = (ULONG)(ULONG_PTR)PsGetCurrentThreadId(); \
-        ResolvePidInfo(logBuf->Entries[index].ProcessId, &logBuf->Entries[index].ParentProcessId, logBuf->Entries[index].ImageName);
+#define LOG_CB_START(CatBit) \
+    { \
+        PSYSCALL_LOG_BUFFER _lb = (PSYSCALL_LOG_BUFFER)g_RingBuffer; \
+        ULONG _callerPid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId(); \
+        ULONG _ppid = 0; UCHAR _img[MAX_IMAGE_NAME]; BOOLEAN _isWow64 = FALSE; \
+        if (NangaShouldLog(_lb, (CatBit), _callerPid, FALSE, &_ppid, _img, &_isWow64)) { \
+            ULONG _seq = 0; \
+            PSYSCALL_LOG_ENTRY entry = NangaClaimEntry(_lb, _callerPid, _ppid, _img, &_seq); \
+            if (entry) { \
+                if (_isWow64) entry->EntryFlags |= ENTRY_FLAG_WOW64; \
+                __try {
 
 #define LOG_CB_END(SsnId) \
-        MemoryBarrier(); \
-        logBuf->Entries[index].SSN = SsnId; \
-    } __except (EXCEPTION_EXECUTE_HANDLER) {} 
-
-void CopyStringSafe(PUCHAR Dest, PCUNICODE_STRING Source) {
-    if (Source && Source->Buffer) {
-        ULONG len = Source->Length / sizeof(WCHAR);
-        if (len > MAX_PAYLOAD - 1) len = MAX_PAYLOAD - 1;
-        for (ULONG i = 0; i < len; i++) Dest[i] = (UCHAR)Source->Buffer[i];
-        Dest[len] = '\0';
+                    NangaCommitEntry(entry, (ULONG)(SsnId), _seq); \
+                } __except (EXCEPTION_EXECUTE_HANDLER) { \
+                    NangaCommitEntry(entry, (ULONG)(SsnId), _seq); \
+                } \
+            } \
+        } \
     }
-}
 
-// Case-insensitive ASCII compare of a UNICODE_STRING against a NUL-terminated
-// ASCII literal. Returns TRUE on match.
 static BOOLEAN UnicodeEqualsAsciiCI(PCUNICODE_STRING U, const char* A) {
     if (!U || !U->Buffer || !A) return FALSE;
     ULONG ulen = U->Length / sizeof(WCHAR);
@@ -842,30 +953,23 @@ static BOOLEAN UnicodeEqualsAsciiCI(PCUNICODE_STRING U, const char* A) {
     return TRUE;
 }
 
-// Suppress high-volume TCP/IP-stack value reads/writes that svchost spams
-// continuously and which drown real security events.  Filtered kernel-side
-// (before ring-slot claim) so the noise can't overflow the buffer.
 static BOOLEAN IsNoisyRegValueName(PCUNICODE_STRING ValueName) {
     if (!ValueName || ValueName->Length == 0) return FALSE;
     static const char* kNoisy[] = {
-        "NameServer",            "DhcpNameServer",     "DhcpDomain",
-        "DhcpDefaultGateway",    "DhcpIPAddress",      "DhcpSubnetMask",
-        "DhcpServer",            "RegistrationEnabled","EnableDHCP",
-        "T1",                    "T2",                 "Lease",
-        "LeaseObtainedTime",     "LeaseTerminatesTime","DhcpConnForceBroadcastFlag",
-        "AddressType",           "IPAutoconfigurationAddress",
-        "IPAutoconfigurationMask","IPAutoconfigurationSeed",
-        "NTEContextList",        "DhcpInterfaceOptions",
-        "DhcpGatewayHardware",   "DhcpGatewayHardwareCount",
+        "NameServer", "DhcpNameServer", "DhcpDomain",
+        "DhcpDefaultGateway", "DhcpIPAddress", "DhcpSubnetMask",
+        "DhcpServer", "RegistrationEnabled", "EnableDHCP",
+        "T1", "T2", "Lease", "LeaseObtainedTime", "LeaseTerminatesTime",
+        "DhcpConnForceBroadcastFlag", "AddressType", "IPAutoconfigurationAddress",
+        "IPAutoconfigurationMask", "IPAutoconfigurationSeed",
+        "NTEContextList", "DhcpInterfaceOptions",
+        "DhcpGatewayHardware", "DhcpGatewayHardwareCount",
     };
     for (ULONG i = 0; i < RTL_NUMBER_OF(kNoisy); i++)
         if (UnicodeEqualsAsciiCI(ValueName, kNoisy[i])) return TRUE;
     return FALSE;
 }
 
-// Resolve a registry KCB Object into "\REGISTRY\MACHINE\..." form and
-// append "\<ValueName>" if supplied. Writes into the 256-byte DataPayload.
-// Silently falls back to ValueName-only on path-resolution failure.
 static VOID FormatKeyValuePath(PUCHAR Dest, PVOID KeyObject, PCUNICODE_STRING ValueName) {
     PCUNICODE_STRING keyName = NULL;
     NTSTATUS s = STATUS_UNSUCCESSFUL;
@@ -891,44 +995,26 @@ static VOID FormatKeyValuePath(PUCHAR Dest, PVOID KeyObject, PCUNICODE_STRING Va
 // ===================================================================
 // Callbacks (Registry, Process, Thread)
 // ===================================================================
-// Registry callback. Pared down to four high-signal Pre-ops only — value
-// read / value write / value delete / key delete. All other notify classes
-// (Create, Open, Enumerate, QueryKey, KeyHandleClose, SetInformation, Load
-// /Save/Restore, Rename, all Post-*) are pure noise for our use case and
-// were the dominant source of ring-buffer overflow on idle systems.
-//
-// For each kept op the kernel resolves the full key path via
-// CmCallbackGetKeyObjectIDEx() and formats DataPayload as
-// "\REGISTRY\MACHINE\...\KeyName\ValueName" (or just "\REGISTRY\..." for
-// RegNtPreDeleteKey). A ValueName blacklist suppresses the TCP/IP stack
-// churn (NameServer, DhcpDomain, RegistrationEnabled, ...) before we even
-// claim a ring slot.
 NTSTATUS RegistryCallback(PVOID Context, PVOID RegClass, PVOID Arg2) {
     UNREFERENCED_PARAMETER(Context);
-    if (!g_RingBuffer || !((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) return STATUS_SUCCESS;
-    REG_NOTIFY_CLASS NotifyClass = (REG_NOTIFY_CLASS)(ULONG_PTR)RegClass;
-    if (!Arg2) return STATUS_SUCCESS;
+    if (!g_RingBuffer || !((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled || !Arg2)
+        return STATUS_SUCCESS;
 
+    REG_NOTIFY_CLASS NotifyClass = (REG_NOTIFY_CLASS)(ULONG_PTR)RegClass;
     switch (NotifyClass) {
         case RegNtPreSetValueKey: {
             PREG_SET_VALUE_KEY_INFORMATION info = (PREG_SET_VALUE_KEY_INFORMATION)Arg2;
             if (IsNoisyRegValueName(info->ValueName)) return STATUS_SUCCESS;
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            logBuf->Entries[index].Param3 = (ULONG64)info->Type;
-            logBuf->Entries[index].Param4 = (ULONG64)info->DataSize;
-            FormatKeyValuePath(logBuf->Entries[index].DataPayload, info->Object, info->ValueName);
-            {
-                ULONG dataLen = info->DataSize;
-                if (dataLen > MAX_WRITTEN_DATA) dataLen = MAX_WRITTEN_DATA;
-                logBuf->Entries[index].WrittenDataLen = 0;
-                __try {
-                    if (info->Data && dataLen > 0) {
-                        RtlCopyMemory(logBuf->Entries[index].WrittenData, info->Data, dataLen);
-                        logBuf->Entries[index].WrittenDataLen = (USHORT)dataLen;
-                    }
-                } __except(EXCEPTION_EXECUTE_HANDLER) {}
+            LOG_CB_START(NANGA_CAT_REGISTRY)
+            entry->Param1 = (ULONG64)NotifyClass;
+            entry->Param2 = (ULONG64)info->Object;
+            entry->Param3 = (ULONG64)info->Type;
+            entry->Param4 = (ULONG64)info->DataSize;
+            FormatKeyValuePath(entry->DataPayload, info->Object, info->ValueName);
+            if (info->Data && info->DataSize > 0) {
+                ULONG dataLen = info->DataSize > MAX_WRITTEN_DATA ? MAX_WRITTEN_DATA : info->DataSize;
+                if (SafeCopyFromUser(entry->WrittenData, info->Data, dataLen))
+                    entry->WrittenDataLen = (USHORT)dataLen;
             }
             LOG_CB_END(0x999)
             break;
@@ -936,30 +1022,30 @@ NTSTATUS RegistryCallback(PVOID Context, PVOID RegClass, PVOID Arg2) {
         case RegNtPreQueryValueKey: {
             PREG_QUERY_VALUE_KEY_INFORMATION info = (PREG_QUERY_VALUE_KEY_INFORMATION)Arg2;
             if (IsNoisyRegValueName(info->ValueName)) return STATUS_SUCCESS;
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            logBuf->Entries[index].Param3 = (ULONG64)info->KeyValueInformationClass;
-            FormatKeyValuePath(logBuf->Entries[index].DataPayload, info->Object, info->ValueName);
+            LOG_CB_START(NANGA_CAT_REGISTRY)
+            entry->Param1 = (ULONG64)NotifyClass;
+            entry->Param2 = (ULONG64)info->Object;
+            entry->Param3 = (ULONG64)info->KeyValueInformationClass;
+            FormatKeyValuePath(entry->DataPayload, info->Object, info->ValueName);
             LOG_CB_END(0x999)
             break;
         }
         case RegNtPreDeleteValueKey: {
             PREG_DELETE_VALUE_KEY_INFORMATION info = (PREG_DELETE_VALUE_KEY_INFORMATION)Arg2;
             if (IsNoisyRegValueName(info->ValueName)) return STATUS_SUCCESS;
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            FormatKeyValuePath(logBuf->Entries[index].DataPayload, info->Object, info->ValueName);
+            LOG_CB_START(NANGA_CAT_REGISTRY)
+            entry->Param1 = (ULONG64)NotifyClass;
+            entry->Param2 = (ULONG64)info->Object;
+            FormatKeyValuePath(entry->DataPayload, info->Object, info->ValueName);
             LOG_CB_END(0x999)
             break;
         }
         case RegNtPreDeleteKey: {
             PREG_DELETE_KEY_INFORMATION info = (PREG_DELETE_KEY_INFORMATION)Arg2;
-            LOG_CB_START_STATUS
-            logBuf->Entries[index].Param1 = (ULONG64)NotifyClass;
-            logBuf->Entries[index].Param2 = (ULONG64)info->Object;
-            FormatKeyValuePath(logBuf->Entries[index].DataPayload, info->Object, NULL);
+            LOG_CB_START(NANGA_CAT_REGISTRY)
+            entry->Param1 = (ULONG64)NotifyClass;
+            entry->Param2 = (ULONG64)info->Object;
+            FormatKeyValuePath(entry->DataPayload, info->Object, NULL);
             LOG_CB_END(0x999)
             break;
         }
@@ -968,131 +1054,163 @@ NTSTATUS RegistryCallback(PVOID Context, PVOID RegClass, PVOID Arg2) {
     return STATUS_SUCCESS;
 }
 
-// Process Tracker (Ex variant — gives us PPS_CREATE_NOTIFY_INFO with the
-// full command line at creation time).  Requires the driver image to have
-// IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY set (linker /INTEGRITYCHECK in
-// Nanga_Manager.ps1), otherwise PsSetCreateProcessNotifyRoutineEx returns
-// STATUS_ACCESS_DENIED.
-//
-// Why the Ex variant: the non-Ex callback only gives parent+child PIDs.
-// User-mode injection cannot reliably catch CreateProcessInternalW in
-// short-lived children like `cmd /c "ping …"` — by the time we inject and
-// install MinHook trampolines, cmd has already spawned its grandchild.
-// The kernel callback fires synchronously at create-time, so it wins.
 void ProcessNotify(PEPROCESS Process, HANDLE ProcessId, PPS_CREATE_NOTIFY_INFO CreateInfo) {
-    UNREFERENCED_PARAMETER(Process);
     ULONG newPid = (ULONG)(ULONG_PTR)ProcessId;
-
     if (CreateInfo) {
-        // === Process creation ===
         ULONG parentPid = (ULONG)(ULONG_PTR)CreateInfo->ParentProcessId;
-
-        // Always populate the cache for newly created processes — even ones we
-        // don't track — so target-process resolution from a HANDLE arg in some
-        // tracked process picks up the right ImageName.
         UCHAR childImg[MAX_IMAGE_NAME] = { 0 };
-        PEPROCESS ep = NULL;
-        if (NT_SUCCESS(PsLookupProcessByProcessId(ProcessId, &ep))) {
-            PCHAR img = PsGetProcessImageFileName(ep);
+        BOOLEAN isWow64 = FALSE;
+        if (Process) {
+            PCHAR img = PsGetProcessImageFileName(Process);
             if (img) RtlCopyMemory(childImg, img, MAX_IMAGE_NAME - 1);
-            ObDereferenceObject(ep);
+            isWow64 = (g_PsGetProcessWow64Process && g_PsGetProcessWow64Process(Process) != NULL);
         }
-        CachePut(newPid, parentPid, childImg);
+        CachePut(newPid, parentPid, childImg, isWow64);
 
         if (IsTrackedPid(parentPid)) {
             AddTrackedPid(newPid);
         }
-        if (g_RingBuffer && ((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) {
-            LOG_CB_START_VOID
-            logBuf->Entries[index].Param1 = (ULONG64)newPid;
-            logBuf->Entries[index].Param2 = (ULONG64)parentPid;
-            // Also surface the resolved child image as the target so the reader
-            // can render "cmd.exe -> notepad.exe" without a separate lookup.
-            logBuf->Entries[index].TargetProcessId = newPid;
-            RtlCopyMemory(logBuf->Entries[index].TargetImageName, childImg, MAX_IMAGE_NAME);
 
-            // Capture the command line into DataPayload — wide → ASCII,
-            // truncated to fit MAX_PAYLOAD (with room for a NUL).  The
-            // reader's existing EscapeJsonString path will surface this as
-            // the JSON "payload" field of the SSN 0x888 event automatically.
-            // CommandLine can be NULL for kernel-spawned processes; guard.
-            if (CreateInfo->CommandLine && CreateInfo->CommandLine->Buffer &&
-                CreateInfo->CommandLine->Length > 0) {
-                USHORT wchars = CreateInfo->CommandLine->Length / sizeof(WCHAR);
-                ULONG cap = (ULONG)sizeof(logBuf->Entries[index].DataPayload) - 1;
-                if (wchars > cap) wchars = (USHORT)cap;
-                PWCHAR src = CreateInfo->CommandLine->Buffer;
-                for (USHORT i = 0; i < wchars; i++) {
-                    WCHAR w = src[i];
-                    // Flatten to ASCII (the reader does its own JSON escape).
-                    // Non-printables become '.' so the resulting string is a
-                    // clean single-line payload.
-                    UCHAR c;
-                    if (w < 0x20 || w >= 0x7F) c = (w == 0x09) ? ' ' : '.';
-                    else c = (UCHAR)w;
-                    logBuf->Entries[index].DataPayload[i] = c;
-                }
-                logBuf->Entries[index].DataPayload[wchars] = 0;
+        LOG_CB_START(NANGA_CAT_PROCESS)
+        entry->Param1 = (ULONG64)newPid;
+        entry->Param2 = (ULONG64)parentPid;
+        // Real creator PID vs declared ParentProcessId: a mismatch (when
+        // creatorPid > 4) detects PPID spoofing (PROC_THREAD_ATTRIBUTE_PARENT_PROCESS).
+        ULONG creatorPid = (ULONG)(ULONG_PTR)CreateInfo->CreatingThreadId.UniqueProcess;
+        entry->Param3 = (ULONG64)creatorPid;
+        if (creatorPid > 4 && parentPid > 4 && creatorPid != parentPid) {
+            entry->EntryFlags |= ENTRY_FLAG_PPID_SPOOFED;
+            if (IsTrackedPid(creatorPid)) AddTrackedPid(newPid);
+        }
+        entry->TargetProcessId = newPid;
+        RtlCopyMemory(entry->TargetImageName, childImg, MAX_IMAGE_NAME);
+        if (isWow64) entry->EntryFlags |= ENTRY_FLAG_WOW64;
+
+        if (CreateInfo->CommandLine && CreateInfo->CommandLine->Buffer && CreateInfo->CommandLine->Length > 0) {
+            USHORT wchars = CreateInfo->CommandLine->Length / sizeof(WCHAR);
+            ULONG cap = MAX_PAYLOAD - 1;
+            if (wchars > cap) wchars = (USHORT)cap;
+            PWCHAR src = CreateInfo->CommandLine->Buffer;
+            for (USHORT i = 0; i < wchars; i++) {
+                WCHAR w = src[i];
+                entry->DataPayload[i] = (w < 0x20 || w >= 0x7F) ? ((w == 0x09) ? ' ' : '.') : (UCHAR)w;
             }
-
-            LOG_CB_END(0x888)
+            entry->DataPayload[wchars] = 0;
         }
+        LOG_CB_END(0x888)
     } else {
-        // === Process termination ===
-        if (g_RingBuffer && ((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) {
-            LOG_CB_START_VOID
-            logBuf->Entries[index].Param1 = (ULONG64)newPid;
-            LOG_CB_END(0x889)
-        }
+        LOG_CB_START(NANGA_CAT_PROCESS)
+        entry->Param1 = (ULONG64)newPid;
+        LOG_CB_END(0x889)
+
         RemoveTrackedPid(newPid);
         CacheRemove(newPid);
-        // The handle table belonging to this PID is gone — wipe any cached
-        // resolutions for it so a brand-new PID with the same numeric value
-        // doesn't reuse stale entries.
         HandleCacheInvalidateProcess(newPid);
     }
 }
 
 void ThreadNotify(HANDLE ProcessId, HANDLE ThreadId, BOOLEAN Create) {
-    if (Create && g_RingBuffer && ((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) {
-        LOG_CB_START_VOID
-        logBuf->Entries[index].Param1 = (ULONG64)ProcessId;
-        logBuf->Entries[index].Param2 = (ULONG64)ThreadId;
-        logBuf->Entries[index].TargetProcessId = (ULONG)(ULONG_PTR)ProcessId;
-        PEPROCESS ep = NULL;
-        if (NT_SUCCESS(PsLookupProcessByProcessId(ProcessId, &ep))) {
-            PCHAR img = PsGetProcessImageFileName(ep);
-            if (img && img[0])
-                RtlCopyMemory(logBuf->Entries[index].TargetImageName, img, MAX_IMAGE_NAME - 1);
-            ObDereferenceObject(ep);
-        }
-        LOG_CB_END(0x777)
-    }
+    if (!Create) return;
+    LOG_CB_START(NANGA_CAT_THREAD)
+    entry->Param1 = (ULONG64)ProcessId;
+    entry->Param2 = (ULONG64)ThreadId;
+    entry->TargetProcessId = (ULONG)(ULONG_PTR)ProcessId;
+    ULONG dummyPpid = 0;
+    ResolvePidInfo(entry->TargetProcessId, &dummyPpid, entry->TargetImageName);
+    LOG_CB_END(0x777)
 }
 
 // ===================================================================
-// SSDT Engine 
+// Safe Kernel Memory Patching (MDL Remap + IPI Stop-The-World Barrier)
 // ===================================================================
-KIRQL DisableWP() { KIRQL irql = KeRaiseIrqlToDpcLevel(); UINT64 cr0 = __readcr0(); cr0 &= ~(1ULL << 16); __writecr0(cr0); return irql; }
-void EnableWP(KIRQL irql) { UINT64 cr0 = __readcr0(); cr0 |= (1ULL << 16); __writecr0(cr0); KeLowerIrql(irql); }
+typedef struct _IPI_PATCH_CTX {
+    PVOID          Dest;
+    const VOID*    Src;
+    SIZE_T         Len;
+    BOOLEAN        UseCr0Fallback;
+    volatile LONG  Arrived;
+    volatile LONG  Done;
+    ULONG          CpuCount;
+} IPI_PATCH_CTX;
 
-// Forward declarations for the user-mode fallback path. These functions are
-// defined further down (originally for the Win32k SSN resolver) but we want
-// the NT SSN fallback above the INSTALL_HOOK callers.
+static ULONG_PTR IpiPatchCallback(ULONG_PTR Context) {
+    IPI_PATCH_CTX* ctx = (IPI_PATCH_CTX*)Context;
+    ULONG cpu = KeGetCurrentProcessorNumberEx(NULL);
+    InterlockedIncrement(&ctx->Arrived);
+
+    if (cpu == 0) {
+        while (ctx->Arrived < (LONG)ctx->CpuCount) { _mm_pause(); }
+        if (ctx->UseCr0Fallback) {
+            UINT64 cr0 = __readcr0();
+            __writecr0(cr0 & ~(1ULL << 16));
+            RtlCopyMemory(ctx->Dest, ctx->Src, ctx->Len);
+            __writecr0(cr0);
+        } else {
+            RtlCopyMemory(ctx->Dest, ctx->Src, ctx->Len);
+        }
+        MemoryBarrier();
+        InterlockedExchange(&ctx->Done, 1);
+    } else {
+        while (!ctx->Done) { _mm_pause(); }
+    }
+    int regs[4];
+    __cpuid(regs, 0); // serialize instruction fetch pipeline on every core
+    return 0;
+}
+
+static BOOLEAN SafeWriteKernelMemory(PVOID dest, const VOID* src, SIZE_T len) {
+    if (!dest || !src || len == 0) return FALSE;
+
+    // Preferred path: MDL remap + PAGE_READWRITE + IPI stop-the-world write.
+    PMDL mdl = IoAllocateMdl(dest, (ULONG)len, FALSE, FALSE, NULL);
+    if (mdl) {
+        BOOLEAN locked = FALSE;
+        PVOID mapped = NULL;
+        __try {
+            MmProbeAndLockPages(mdl, KernelMode, IoReadAccess);
+            locked = TRUE;
+            mapped = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached, NULL, FALSE, NormalPagePriority);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            mapped = NULL;
+        }
+        if (mapped) {
+            NTSTATUS st = MmProtectMdlSystemAddress(mdl, PAGE_READWRITE);
+            if (NT_SUCCESS(st)) {
+                IPI_PATCH_CTX ctx = { 0 };
+                ctx.Dest           = mapped;
+                ctx.Src            = src;
+                ctx.Len            = len;
+                ctx.UseCr0Fallback = FALSE;
+                ctx.CpuCount       = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+                KeIpiGenericCall(IpiPatchCallback, (ULONG_PTR)&ctx);
+                MmUnmapLockedPages(mapped, mdl);
+                MmUnlockPages(mdl);
+                IoFreeMdl(mdl);
+                return TRUE;
+            }
+            MmUnmapLockedPages(mapped, mdl);
+        }
+        if (locked) MmUnlockPages(mdl);
+        IoFreeMdl(mdl);
+    }
+
+    // Fallback: IPI-synchronized CR0.WP write (for non-MDL-mappable regions).
+    IPI_PATCH_CTX ctx = { 0 };
+    ctx.Dest           = dest;
+    ctx.Src            = src;
+    ctx.Len            = len;
+    ctx.UseCr0Fallback = TRUE;
+    ctx.CpuCount       = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+    KeIpiGenericCall(IpiPatchCallback, (ULONG_PTR)&ctx);
+    return TRUE;
+}
+
 static ULONG ExtractSSNFromStub(PUCHAR funcAddr);
 static PVOID FindExportInModule(PVOID moduleBase, const CHAR* funcName);
 
-// Cached referenced EPROCESS of a user-mode process that has ntdll.dll
-// loaded, plus the ntdll base address in that process's address space.
-// Populated lazily on the first call to GetSyscallNumberFromNtdll.
-// Released in DriverUnload.
 static PEPROCESS g_NtdllProc     = NULL;
 static PVOID     g_NtdllBaseUser = NULL;
 
-// Try to use Process as a host for ntdll SSN resolution. On success caches
-// the (Process, ntdllBase) pair in g_NtdllProc / g_NtdllBaseUser and returns
-// TRUE. Caller must hold a reference on Process for the duration of this call;
-// the reference is transferred to g_NtdllProc on success.
 static BOOLEAN TryCacheNtdllHost(PEPROCESS Process) {
     PVOID peb = PsGetProcessPeb(Process);
     if (!peb) return FALSE;
@@ -1102,15 +1220,15 @@ static BOOLEAN TryCacheNtdllHost(PEPROCESS Process) {
     KAPC_STATE apc;
     KeStackAttachProcess(Process, &apc);
     __try {
-        PVOID ldr = *(PVOID*)((PUCHAR)peb + PEB_LDR_OFFSET);
+        PVOID ldr = *(PVOID*)((PUCHAR)peb + g_OffPebLdr);
         if (ldr) {
-            PLIST_ENTRY head = (PLIST_ENTRY)((PUCHAR)ldr + LDR_INMEMORDER_OFFSET);
+            PLIST_ENTRY head = (PLIST_ENTRY)((PUCHAR)ldr + g_OffLdrInMemOrder);
             PLIST_ENTRY curr = head->Flink;
             ULONG safety = 0;
             while (curr != head && safety++ < 512) {
-                PUCHAR mod = (PUCHAR)curr - LDR_INMEMORDER_FIELD_OFFSET;
-                PVOID dllBase = *(PVOID*)(mod + LDR_MOD_DLLBASE_OFFSET);
-                UNICODE_STRING baseName = *(PUNICODE_STRING)(mod + LDR_MOD_BASEDLLNAME_OFFSET);
+                PUCHAR mod = (PUCHAR)curr - g_OffLdrInMemField;
+                PVOID dllBase = *(PVOID*)(mod + g_OffLdrDllBase);
+                UNICODE_STRING baseName = *(PUNICODE_STRING)(mod + g_OffLdrBaseName);
                 if (baseName.Buffer && baseName.Length > 0 &&
                     RtlEqualUnicodeString(&baseName, &ntdllName, TRUE)) {
                     foundBase = dllBase;
@@ -1119,19 +1237,14 @@ static BOOLEAN TryCacheNtdllHost(PEPROCESS Process) {
                 curr = curr->Flink;
             }
         }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
     KeUnstackDetachProcess(&apc);
     if (!foundBase) return FALSE;
-    g_NtdllProc     = Process;     // reference now owned by the cache
+    g_NtdllProc     = Process;
     g_NtdllBaseUser = foundBase;
-    DbgPrint("[SyscallLogger] ntdll host cached: pid=%lu base=%p\n",
-             (ULONG)(ULONG_PTR)PsGetProcessId(Process), foundBase);
     return TRUE;
 }
 
-// Find a user-mode process with ntdll loaded by brute-forcing PIDs via
-// PsLookupProcessByProcessId (which IS reliably exported, unlike
-// PsGetNextProcess). PIDs on Windows are 4-byte aligned.
 static BOOLEAN AcquireNtdllHost(VOID) {
     if (g_NtdllProc) return TRUE;
     for (ULONG_PTR pid = 8; pid < 65536; pid += 4) {
@@ -1143,9 +1256,6 @@ static BOOLEAN AcquireNtdllHost(VOID) {
     return FALSE;
 }
 
-// Resolve a syscall's SSN by reading the user-mode ntdll.dll stub. Used when
-// ntoskrnl doesn't export the corresponding Zw* symbol — on Win10 19045+ this
-// affects NtWriteVirtualMemory, NtReadVirtualMemory, NtCreateThreadEx, etc.
 ULONG GetSyscallNumberFromNtdll(const CHAR* NtFuncName) {
     if (!AcquireNtdllHost()) return 0;
     ULONG ssn = 0;
@@ -1154,9 +1264,8 @@ ULONG GetSyscallNumberFromNtdll(const CHAR* NtFuncName) {
     __try {
         PUCHAR funcAddr = (PUCHAR)FindExportInModule(g_NtdllBaseUser, NtFuncName);
         if (funcAddr) ssn = ExtractSSNFromStub(funcAddr);
-    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
     KeUnstackDetachProcess(&apc);
-    DbgPrint("[SyscallLogger] ntdll SSN(%s) = %lu\n", NtFuncName, ssn);
     return ssn;
 }
 
@@ -1165,11 +1274,6 @@ ULONG GetSyscallNumber(PCWSTR ZwFunctionName) {
     PUCHAR pZwFunc = (PUCHAR)MmGetSystemRoutineAddress(&funcName);
     if (!pZwFunc) return 0;
 
-    // Follow `E9 rel32` thunks once.  Win11 24H2 exports several Zw* as
-    // jmp-thunks to their Nt* (Zw{Read,Write}VirtualMemory in particular).
-    // Without following, the disasm scans past the jmp into adjacent code
-    // and either finds F_ERROR or — worse — a spurious B8 byte that yields
-    // a garbage SSN.
     __try {
         if (pZwFunc[0] == 0xE9) {
             LONG rel = *(LONG*)(pZwFunc + 1);
@@ -1177,10 +1281,6 @@ ULONG GetSyscallNumber(PCWSTR ZwFunctionName) {
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 
-    // Real syscall stubs always carry `B8 SSN` within the first 8 bytes
-    // (after the 3-byte `4C 8B D1` mov r10,rcx prologue).  Scanning further
-    // risks matching a B8 byte in unrelated adjacent code — the exact bug
-    // that caused us to silently mis-hook Read/WriteVirtualMemory before.
     hde64s hs;
     ULONG offset = 0;
     while (offset < 8) {
@@ -1188,10 +1288,6 @@ ULONG GetSyscallNumber(PCWSTR ZwFunctionName) {
         if (hs.flags & F_ERROR) break;
         if (pZwFunc[offset] == 0xB8) {
             ULONG ssn = (ULONG)hs.imm.imm32;
-            // Sanity-check: real SSNs are bounded.  A garbage 32-bit
-            // immediate (e.g. a pointer-low-half embedded in code) would
-            // almost always blow this bound, so we reject rather than
-            // installing a hook at SSN = 0x77f3a4c0 etc.
             if (ssn < 0x1000) return ssn;
             return 0;
         }
@@ -1200,56 +1296,56 @@ ULONG GetSyscallNumber(PCWSTR ZwFunctionName) {
     return 0;
 }
 
-PSYSTEM_SERVICE_TABLE LocateSSDT() {
+PSYSTEM_SERVICE_TABLE LocateSSDT(VOID) {
     PUCHAR pKiSystemCall64 = (PUCHAR)__readmsr(0xC0000082);
-    for (ULONG i = 0; i < 512; i++) { if (pKiSystemCall64[i] == 0xE9) { pKiSystemCall64 += 5 + *(PLONG)(pKiSystemCall64 + i + 1); break; } }
+    for (ULONG i = 0; i < 512; i++) {
+        if (pKiSystemCall64[i] == 0xE9) {
+            pKiSystemCall64 += 5 + *(PLONG)(pKiSystemCall64 + i + 1);
+            break;
+        }
+    }
     for (ULONG i = 0; i < 8192; i++) {
-        if (pKiSystemCall64[i] == 0x4C && pKiSystemCall64[i+1] == 0x8D) {
+        if (pKiSystemCall64[i] == 0x4C && pKiSystemCall64[i + 1] == 0x8D) {
             LONG offset = *(PLONG)(pKiSystemCall64 + i + 3);
             PSYSTEM_SERVICE_TABLE possibleSSDT = (PSYSTEM_SERVICE_TABLE)(pKiSystemCall64 + i + 7 + offset);
-            __try { if (possibleSSDT->NumberOfServices > 100 && possibleSSDT->NumberOfServices < 1000) { if ((ULONG64)possibleSSDT->ServiceTableBase > 0xFFFFF80000000000) return possibleSSDT; } } __except (1) {}
+            if (!MmIsAddressValid(possibleSSDT)) continue;
+            if (possibleSSDT->NumberOfServices > 100 && possibleSSDT->NumberOfServices < 1000 &&
+                (ULONG64)possibleSSDT->ServiceTableBase > 0xFFFFF80000000000ULL) {
+                return possibleSSDT;
+            }
         }
-    } return NULL;
-}
-
-// SSDT entry encoding on x64 packs the offset into the upper 28 bits
-// (entry = (offset << 4) | argcount_div_4). The offset is therefore a signed
-// 28-bit value: ±0x0800_0000 (±128 MB) from the SSDT base.
-#define SSDT_OFFSET_MAX  (0x07FFFFFFLL)
-#define SSDT_OFFSET_MIN  (-0x08000000LL)
-
-// Scan ±1 MB around an anchor address for >=14 consecutive 0xCC/0x90 bytes
-// (function padding). The anchor must lie inside an executable module so
-// that interfunction padding actually exists. Wrapped in __try to survive
-// unmapped pages on either side of the search window.
-PVOID FindCodeCaveNear(PVOID Anchor) {
-    if (!Anchor) return NULL;
-    PUCHAR pText = (PUCHAR)Anchor;
-    if (pText[0] == 0xE9) pText += 5 + *(PLONG)(&pText[1]);
-    ULONG matchCount = 0;
-    __try { for (LONG i = 0; i > -1048576L; i--) { if (pText[i] == 0xCC || pText[i] == 0x90) { if (++matchCount == 14) return (PVOID)&pText[i]; } else matchCount = 0; } } __except (1) {}
-    matchCount = 0;
-    __try { for (LONG i = 0; i < 1048576L; i++) { if (pText[i] == 0xCC || pText[i] == 0x90) { if (++matchCount == 14) return (PVOID)(&pText[i] - 13); } else matchCount = 0; } } __except (1) {}
+    }
     return NULL;
 }
 
-// Back-compat: original caller used KiSystemCall64 as the anchor.
-PVOID FindExecutableCodeCave() {
-    return FindCodeCaveNear((PVOID)__readmsr(0xC0000082));
+#define SSDT_OFFSET_MAX  (0x07FFFFFFLL)
+#define SSDT_OFFSET_MIN  (-0x08000000LL)
+
+PVOID FindCodeCaveNear(PVOID Anchor) {
+    if (!Anchor) return NULL;
+    PUCHAR pText = (PUCHAR)Anchor;
+    if (MmIsAddressValid(pText) && pText[0] == 0xE9) pText += 5 + *(PLONG)(&pText[1]);
+    ULONG matchCount = 0;
+    for (LONG i = 0; i > -1048576L; i--) {
+        if (!MmIsAddressValid(&pText[i])) { matchCount = 0; i -= 4095; continue; }
+        if (pText[i] == 0xCC || pText[i] == 0x90) {
+            if (++matchCount == 14) return (PVOID)&pText[i];
+        } else matchCount = 0;
+    }
+    matchCount = 0;
+    for (LONG i = 0; i < 1048576L; i++) {
+        if (!MmIsAddressValid(&pText[i])) { matchCount = 0; i += 4095; continue; }
+        if (pText[i] == 0xCC || pText[i] == 0x90) {
+            if (++matchCount == 14) return (PVOID)(&pText[i] - 13);
+        } else matchCount = 0;
+    }
+    return NULL;
 }
 
-// Resolve the original handler of an SSDT entry (sign-extends the offset).
 static PVOID DecodeSSDTEntry(PLONG ssdtBase, LONG entry) {
     return (PVOID)((PUCHAR)ssdtBase + (entry >> 4));
 }
 
-// Generic SSDT install for either the NT or Win32k descriptor. Encodes the
-// hook offset safely: refuses to install (rather than silently truncating
-// and corrupting the entry) if no reachable target can be encoded.
-//
-// The cave anchor is derived from an existing valid entry in the same SSDT
-// so that the trampoline lands inside the same module as the SSDT — that
-// guarantees the (cave - ssdtBase) offset fits in 28 bits.
 static NTSTATUS InstallSSDTHookEx(PSYSTEM_SERVICE_TABLE table, ULONG SSN,
                                   PVOID HookRoutine, PLONG OutOrigEnt,
                                   PVOID* OutOrigAddr, PVOID* OutCaveAddr) {
@@ -1261,34 +1357,27 @@ static NTSTATUS InstallSSDTHookEx(PSYSTEM_SERVICE_TABLE table, ULONG SSN,
     if (OutCaveAddr) *OutCaveAddr = NULL;
 
     LONG64 offset64 = (LONG64)HookRoutine - (LONG64)ssdtBase;
-    KIRQL irql;
     if (offset64 <= SSDT_OFFSET_MAX && offset64 >= SSDT_OFFSET_MIN) {
-        irql = DisableWP();
-        InterlockedExchange(&ssdtBase[SSN], (LONG)((offset64 << 4) | (oldEntry & 0xF)));
-        EnableWP(irql);
-        return STATUS_SUCCESS;
+        LONG newEnt = (LONG)((offset64 << 4) | (oldEntry & 0xF));
+        return SafeWriteKernelMemory(&ssdtBase[SSN], &newEnt, sizeof(LONG))
+            ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
     }
 
-    // Out of range — need a near trampoline. Anchor on an existing handler
-    // so the cave is in the same module as the SSDT.
     PVOID anchor = DecodeSSDTEntry(ssdtBase, oldEntry);
     PVOID pCave  = FindCodeCaveNear(anchor);
     if (!pCave) return STATUS_UNSUCCESSFUL;
 
     LONG64 caveOffset = (LONG64)pCave - (LONG64)ssdtBase;
-    if (caveOffset > SSDT_OFFSET_MAX || caveOffset < SSDT_OFFSET_MIN) {
-        // Same-module assumption broken — refuse rather than corrupt the entry.
-        return STATUS_UNSUCCESSFUL;
-    }
+    if (caveOffset > SSDT_OFFSET_MAX || caveOffset < SSDT_OFFSET_MIN) return STATUS_UNSUCCESSFUL;
 
     if (OutCaveAddr) *OutCaveAddr = pCave;
-    UCHAR jmpAbsolute[14] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+    UCHAR jmpAbsolute[14] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0,0,0,0,0,0,0,0 };
     *(PVOID*)&jmpAbsolute[6] = HookRoutine;
-    irql = DisableWP();
-    RtlCopyMemory(pCave, jmpAbsolute, 14);
-    InterlockedExchange(&ssdtBase[SSN], (LONG)((caveOffset << 4) | (oldEntry & 0xF)));
-    EnableWP(irql);
-    return STATUS_SUCCESS;
+    if (!SafeWriteKernelMemory(pCave, jmpAbsolute, 14)) return STATUS_UNSUCCESSFUL;
+
+    LONG newEnt = (LONG)((caveOffset << 4) | (oldEntry & 0xF));
+    return SafeWriteKernelMemory(&ssdtBase[SSN], &newEnt, sizeof(LONG))
+        ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
 NTSTATUS InstallSSDTHook(ULONG SSN, PVOID HookRoutine, PLONG OutOrigEnt, PVOID* OutOrigAddr, PVOID* OutCaveAddr) {
@@ -1298,25 +1387,13 @@ NTSTATUS InstallSSDTHook(ULONG SSN, PVOID HookRoutine, PLONG OutOrigEnt, PVOID* 
 VOID RemoveSSDTHook(ULONG SSN, LONG OriginalEntry, PVOID CodeCaveAddress) {
     UNREFERENCED_PARAMETER(CodeCaveAddress);
     if (!g_SSDT || OriginalEntry == 0) return;
-    KIRQL irql = DisableWP();
-    InterlockedExchange(&g_SSDT->ServiceTableBase[SSN], OriginalEntry);
-    EnableWP(irql);
-    // Intentionally do NOT scribble 0xCC over the cave at unload.  The cave
-    // sits in ntoskrnl's inter-function padding (see FindCodeCaveNear) — not
-    // in our driver image — so leaving the stale `JMP [HookRoutine]` bytes
-    // there is harmless once the SSDT entry is restored (no new syscall
-    // reaches the trampoline).  Overwriting them races with any CPU mid-
-    // decode of the trampoline's `FF 25 …` indirect jump on another core,
-    // which can fault at a junk target → contributes to bugcheck 0xCE.
+    SafeWriteKernelMemory(&g_SSDT->ServiceTableBase[SSN], &OriginalEntry, sizeof(LONG));
 }
 
-// No-op IPI target used by DriverUnload as a system-wide instruction-stream
-// barrier between SSDT restore and the post-restore drain.  KeIpiGenericCall
-// runs the routine on every logical processor and only returns once every
-// CPU has executed it — guaranteeing no core is sitting on a stale RIP
-// inside our (now-unhooked) trampoline path before we sleep.
 static ULONG_PTR NangaUnloadIpiNoop(ULONG_PTR Context) {
     UNREFERENCED_PARAMETER(Context);
+    int regs[4];
+    __cpuid(regs, 0);
     return 0;
 }
 
@@ -1338,22 +1415,22 @@ static ULONG_PTR NangaUnloadIpiNoop(ULONG_PTR Context) {
 #define AUTO_TRACK_TARGET() \
     do { \
         if (IsTrackedPid((ULONG)(ULONG_PTR)PsGetCurrentProcessId())) { \
-            ULONG _tp = logBuf->Entries[index].TargetProcessId; \
+            ULONG _tp = entry->TargetProcessId; \
             if (_tp > 4) AddTrackedPid(_tp); \
         } \
     } while (0)
 
 #define STAMP_PROC_TARGET(handle) \
-    logBuf->Entries[index].TargetProcessId = ResolveProcHandleToPid((HANDLE)(handle), logBuf->Entries[index].TargetImageName); \
+    entry->TargetProcessId = ResolveProcHandleToPid((HANDLE)(handle), entry->TargetImageName); \
     AUTO_TRACK_TARGET();
 #define STAMP_THREAD_TARGET(handle) \
-    logBuf->Entries[index].TargetProcessId = ResolveThreadHandleToPid((HANDLE)(handle), logBuf->Entries[index].TargetImageName); \
+    entry->TargetProcessId = ResolveThreadHandleToPid((HANDLE)(handle), entry->TargetImageName); \
     AUTO_TRACK_TARGET();
 // Resolve the handle's underlying object name and stamp it into DataPayload
 // (only when DataPayload is currently empty — see StampHandleName). For
 // process/thread handles this is a no-op (those resolve to no name).
 #define STAMP_HANDLE_NAME(handle) \
-    StampHandleName((HANDLE)(handle), logBuf->Entries[index].DataPayload);
+    StampHandleName((HANDLE)(handle), entry->DataPayload);
 
 // Each hook below maps Param1..ParamN 1:1 to the syscall's argument list.
 // Output values reachable via pointer args are mirrored into the named
@@ -1362,53 +1439,58 @@ static ULONG_PTR NangaUnloadIpiNoop(ULONG_PTR Context) {
 //
 // NTSTATUS NtAllocateVirtualMemory(HANDLE, PVOID*, ULONG_PTR, PSIZE_T, ULONG, ULONG)
 NTSTATUS HookedNtAllocVM(HANDLE ProcessHandle, PVOID *BaseAddress, ULONG_PTR ZeroBits, PSIZE_T RegionSize, ULONG AllocationType, ULONG Protect) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtAllocateVirtualMemory_t)g_OrigAddr_NtAllocVM)(ProcessHandle, BaseAddress, ZeroBits, RegionSize, AllocationType, Protect);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)BaseAddress;
-    logBuf->Entries[index].Param3 = (ULONG64)ZeroBits;
-    logBuf->Entries[index].Param4 = (ULONG64)RegionSize;
-    logBuf->Entries[index].Param5 = (ULONG64)AllocationType;
-    logBuf->Entries[index].Param6 = (ULONG64)Protect;
-    if (BaseAddress) { __try { logBuf->Entries[index].Returns.BaseAddress = (ULONG64)*BaseAddress; } __except(1){} }
-    if (RegionSize) { __try { logBuf->Entries[index].Returns.RegionSize = (ULONG64)*RegionSize; } __except(1){} }
-    logBuf->Entries[index].Returns.AllocationType = (ULONG64)AllocationType;
-    logBuf->Entries[index].Returns.Protect = (ULONG64)Protect;
-    logBuf->Entries[index].Returns.ZeroBits = (ULONG64)ZeroBits;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ProcessHandle;
+    entry->Param2 = (ULONG64)BaseAddress;
+    entry->Param3 = (ULONG64)ZeroBits;
+    entry->Param4 = (ULONG64)RegionSize;
+    entry->Param5 = (ULONG64)AllocationType;
+    entry->Param6 = (ULONG64)Protect;
+    if (BaseAddress) { __try { entry->Returns.BaseAddress = (ULONG64)*BaseAddress; } __except(1){} }
+    if (RegionSize) { __try { entry->Returns.RegionSize = (ULONG64)*RegionSize; } __except(1){} }
+    entry->Returns.AllocationType = (ULONG64)AllocationType;
+    entry->Returns.Protect = (ULONG64)Protect;
+    entry->Returns.ZeroBits = (ULONG64)ZeroBits;
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtAllocVM)
+    LOG_EVENT_END(g_SSN_NtAllocVM, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtProtectVirtualMemory(HANDLE, PVOID*, PSIZE_T, ULONG, PULONG)
 NTSTATUS HookedNtProtectVM(HANDLE ProcessHandle, PVOID *BaseAddress, PSIZE_T RegionSize, ULONG NewProtect, PULONG OldProtect) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtProtectVirtualMemory_t)g_OrigAddr_NtProtectVM)(ProcessHandle, BaseAddress, RegionSize, NewProtect, OldProtect);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)BaseAddress;
-    logBuf->Entries[index].Param3 = (ULONG64)RegionSize;
-    logBuf->Entries[index].Param4 = (ULONG64)NewProtect;
-    logBuf->Entries[index].Param5 = (ULONG64)OldProtect;
-    if (BaseAddress) { __try { logBuf->Entries[index].Returns.BaseAddress = (ULONG64)*BaseAddress; } __except(1){} }
-    if (RegionSize) { __try { logBuf->Entries[index].Returns.RegionSize = (ULONG64)*RegionSize; } __except(1){} }
-    if (OldProtect) { __try { logBuf->Entries[index].Returns.OldProtect = (ULONG64)*OldProtect; } __except(1){} }
-    logBuf->Entries[index].Returns.NewProtect = (ULONG64)NewProtect;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ProcessHandle;
+    entry->Param2 = (ULONG64)BaseAddress;
+    entry->Param3 = (ULONG64)RegionSize;
+    entry->Param4 = (ULONG64)NewProtect;
+    entry->Param5 = (ULONG64)OldProtect;
+    if (BaseAddress) { __try { entry->Returns.BaseAddress = (ULONG64)*BaseAddress; } __except(1){} }
+    if (RegionSize) { __try { entry->Returns.RegionSize = (ULONG64)*RegionSize; } __except(1){} }
+    if (OldProtect) { __try { entry->Returns.OldProtect = (ULONG64)*OldProtect; } __except(1){} }
+    entry->Returns.NewProtect = (ULONG64)NewProtect;
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtProtectVM)
+    LOG_EVENT_END(g_SSN_NtProtectVM, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtWriteVirtualMemory(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T)
 NTSTATUS HookedNtWriteVM(HANDLE ProcessHandle, PVOID BaseAddress, PVOID Buffer, SIZE_T NumberOfBytesToWrite, PSIZE_T NumberOfBytesWritten) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtWriteVirtualMemory_t)g_OrigAddr_NtWriteVM)(ProcessHandle, BaseAddress, Buffer, NumberOfBytesToWrite, NumberOfBytesWritten);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)BaseAddress;
-    logBuf->Entries[index].Param3 = (ULONG64)Buffer;
-    logBuf->Entries[index].Param4 = (ULONG64)NumberOfBytesToWrite;
-    logBuf->Entries[index].Param5 = (ULONG64)NumberOfBytesWritten;
-    if (NumberOfBytesWritten) { __try { logBuf->Entries[index].Returns.NumberOfBytesWritten = (ULONG64)*NumberOfBytesWritten; } __except(1){} }
-    logBuf->Entries[index].Returns.NumberOfBytesToWrite = (ULONG64)NumberOfBytesToWrite;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ProcessHandle;
+    entry->Param2 = (ULONG64)BaseAddress;
+    entry->Param3 = (ULONG64)Buffer;
+    entry->Param4 = (ULONG64)NumberOfBytesToWrite;
+    entry->Param5 = (ULONG64)NumberOfBytesWritten;
+    if (NumberOfBytesWritten) { __try { entry->Returns.NumberOfBytesWritten = (ULONG64)*NumberOfBytesWritten; } __except(1){} }
+    entry->Returns.NumberOfBytesToWrite = (ULONG64)NumberOfBytesToWrite;
     // Capture preview of written bytes. Strategy 1: read from caller's Buffer
     // (accessible in SSDT hook context since the caller thread's address space
     // is current). Strategy 2 (fallback): attach to target and read from
@@ -1416,13 +1498,12 @@ NTSTATUS HookedNtWriteVM(HANDLE ProcessHandle, PVOID BaseAddress, PVOID Buffer, 
     {
         SIZE_T copyLen = NumberOfBytesToWrite;
         if (copyLen > MAX_WRITTEN_DATA) copyLen = MAX_WRITTEN_DATA;
-        logBuf->Entries[index].WrittenDataLen = 0;
+        entry->WrittenDataLen = 0;
         if (copyLen > 0 && NT_SUCCESS(status)) {
             BOOLEAN captured = FALSE;
             __try {
-                if (Buffer) {
-                    RtlCopyMemory(logBuf->Entries[index].WrittenData, Buffer, copyLen);
-                    logBuf->Entries[index].WrittenDataLen = (USHORT)copyLen;
+                if (Buffer && SafeCopyFromUser(entry->WrittenData, Buffer, copyLen)) {
+                    entry->WrittenDataLen = (USHORT)copyLen;
                     captured = TRUE;
                 }
             } __except(EXCEPTION_EXECUTE_HANDLER) {}
@@ -1437,114 +1518,126 @@ NTSTATUS HookedNtWriteVM(HANDLE ProcessHandle, PVOID BaseAddress, PVOID Buffer, 
                     KAPC_STATE apcState;
                     KeStackAttachProcess(targetEp, &apcState);
                     __try {
-                        RtlCopyMemory(logBuf->Entries[index].WrittenData, BaseAddress, copyLen);
-                        logBuf->Entries[index].WrittenDataLen = (USHORT)copyLen;
+                        RtlCopyMemory(entry->WrittenData, BaseAddress, copyLen);
+                        entry->WrittenDataLen = (USHORT)copyLen;
                     } __except(EXCEPTION_EXECUTE_HANDLER) {}
                     KeUnstackDetachProcess(&apcState);
                     ObDereferenceObject(targetEp);
                 } else if (targetEp) {
                     __try {
-                        RtlCopyMemory(logBuf->Entries[index].WrittenData, BaseAddress, copyLen);
-                        logBuf->Entries[index].WrittenDataLen = (USHORT)copyLen;
+                        RtlCopyMemory(entry->WrittenData, BaseAddress, copyLen);
+                        entry->WrittenDataLen = (USHORT)copyLen;
                     } __except(EXCEPTION_EXECUTE_HANDLER) {}
                 }
             }
         }
     }
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtWriteVM)
+    LOG_EVENT_END(g_SSN_NtWriteVM, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtReadVirtualMemory(HANDLE, PVOID, PVOID, SIZE_T, PSIZE_T)
 NTSTATUS HookedNtReadVM(HANDLE ProcessHandle, PVOID BaseAddress, PVOID Buffer, SIZE_T NumberOfBytesToRead, PSIZE_T NumberOfBytesRead) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtReadVirtualMemory_t)g_OrigAddr_NtReadVM)(ProcessHandle, BaseAddress, Buffer, NumberOfBytesToRead, NumberOfBytesRead);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)BaseAddress;
-    logBuf->Entries[index].Param3 = (ULONG64)Buffer;
-    logBuf->Entries[index].Param4 = (ULONG64)NumberOfBytesToRead;
-    logBuf->Entries[index].Param5 = (ULONG64)NumberOfBytesRead;
-    if (NumberOfBytesRead) { __try { logBuf->Entries[index].Returns.NumberOfBytesRead = (ULONG64)*NumberOfBytesRead; } __except(1){} }
-    logBuf->Entries[index].Returns.NumberOfBytesToRead = (ULONG64)NumberOfBytesToRead;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ProcessHandle;
+    entry->Param2 = (ULONG64)BaseAddress;
+    entry->Param3 = (ULONG64)Buffer;
+    entry->Param4 = (ULONG64)NumberOfBytesToRead;
+    entry->Param5 = (ULONG64)NumberOfBytesRead;
+    if (NumberOfBytesRead) { __try { entry->Returns.NumberOfBytesRead = (ULONG64)*NumberOfBytesRead; } __except(1){} }
+    entry->Returns.NumberOfBytesToRead = (ULONG64)NumberOfBytesToRead;
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtReadVM)
+    LOG_EVENT_END(g_SSN_NtReadVM, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtFreeVirtualMemory(HANDLE, PVOID*, PSIZE_T, ULONG)
 NTSTATUS HookedNtFreeVM(HANDLE ProcessHandle, PVOID *BaseAddress, PSIZE_T RegionSize, ULONG FreeType) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtFreeVirtualMemory_t)g_OrigAddr_NtFreeVM)(ProcessHandle, BaseAddress, RegionSize, FreeType);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)BaseAddress;
-    logBuf->Entries[index].Param3 = (ULONG64)RegionSize;
-    logBuf->Entries[index].Param4 = (ULONG64)FreeType;
-    if (BaseAddress) { __try { logBuf->Entries[index].Returns.BaseAddress = (ULONG64)*BaseAddress; } __except(1){} }
-    if (RegionSize) { __try { logBuf->Entries[index].Returns.RegionSize = (ULONG64)*RegionSize; } __except(1){} }
-    logBuf->Entries[index].Returns.FreeType = (ULONG64)FreeType;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ProcessHandle;
+    entry->Param2 = (ULONG64)BaseAddress;
+    entry->Param3 = (ULONG64)RegionSize;
+    entry->Param4 = (ULONG64)FreeType;
+    if (BaseAddress) { __try { entry->Returns.BaseAddress = (ULONG64)*BaseAddress; } __except(1){} }
+    if (RegionSize) { __try { entry->Returns.RegionSize = (ULONG64)*RegionSize; } __except(1){} }
+    entry->Returns.FreeType = (ULONG64)FreeType;
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtFreeVM)
+    LOG_EVENT_END(g_SSN_NtFreeVM, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtQueryVirtualMemory(HANDLE, PVOID, ULONG, PVOID, SIZE_T, PSIZE_T)
 NTSTATUS HookedNtQueryVM(HANDLE ProcessHandle, PVOID BaseAddress, ULONG MemoryInformationClass, PVOID MemoryInformation, SIZE_T MemoryInformationLength, PSIZE_T ReturnLength) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtQueryVirtualMemory_t)g_OrigAddr_NtQueryVM)(ProcessHandle, BaseAddress, MemoryInformationClass, MemoryInformation, MemoryInformationLength, ReturnLength);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)BaseAddress;
-    logBuf->Entries[index].Param3 = (ULONG64)MemoryInformationClass;
-    logBuf->Entries[index].Param4 = (ULONG64)MemoryInformation;
-    logBuf->Entries[index].Param5 = (ULONG64)MemoryInformationLength;
-    logBuf->Entries[index].Param6 = (ULONG64)ReturnLength;
-    logBuf->Entries[index].Returns.MemoryInformationClass = (ULONG64)MemoryInformationClass;
-    if (ReturnLength) { __try { logBuf->Entries[index].Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, TRUE)
+    entry->Param1 = (ULONG64)ProcessHandle;
+    entry->Param2 = (ULONG64)BaseAddress;
+    entry->Param3 = (ULONG64)MemoryInformationClass;
+    entry->Param4 = (ULONG64)MemoryInformation;
+    entry->Param5 = (ULONG64)MemoryInformationLength;
+    entry->Param6 = (ULONG64)ReturnLength;
+    entry->Returns.MemoryInformationClass = (ULONG64)MemoryInformationClass;
+    if (ReturnLength) { __try { entry->Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtQueryVM)
+    LOG_EVENT_END(g_SSN_NtQueryVM, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtQueueApcThread(HANDLE, PVOID, PVOID, PVOID, PVOID)
 NTSTATUS HookedNtQueueApc(HANDLE ThreadHandle, PVOID ApcRoutine, PVOID ApcArgument1, PVOID ApcArgument2, PVOID ApcArgument3) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtQueueApcThread_t)g_OrigAddr_NtQueueApc)(ThreadHandle, ApcRoutine, ApcArgument1, ApcArgument2, ApcArgument3);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ThreadHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)ApcRoutine;
-    logBuf->Entries[index].Param3 = (ULONG64)ApcArgument1;
-    logBuf->Entries[index].Param4 = (ULONG64)ApcArgument2;
-    logBuf->Entries[index].Param5 = (ULONG64)ApcArgument3;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ThreadHandle;
+    entry->Param2 = (ULONG64)ApcRoutine;
+    entry->Param3 = (ULONG64)ApcArgument1;
+    entry->Param4 = (ULONG64)ApcArgument2;
+    entry->Param5 = (ULONG64)ApcArgument3;
     STAMP_THREAD_TARGET(ThreadHandle)
-    LOG_EVENT_END(g_SSN_NtQueueApc)
+    LOG_EVENT_END(g_SSN_NtQueueApc, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtSetContextThread(HANDLE, PVOID)
 NTSTATUS HookedNtSetCtx(HANDLE ThreadHandle, PVOID Context) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtSetContextThread_t)g_OrigAddr_NtSetCtx)(ThreadHandle, Context);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ThreadHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)Context;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ThreadHandle;
+    entry->Param2 = (ULONG64)Context;
     // Capture CONTEXT structure for thread hijack detection (RIP/RSP mods).
     if (Context && NT_SUCCESS(status)) {
         __try {
-            RtlCopyMemory(logBuf->Entries[index].WrittenData, Context, MAX_WRITTEN_DATA);
-            logBuf->Entries[index].WrittenDataLen = MAX_WRITTEN_DATA;
+            if (SafeCopyFromUser(entry->WrittenData, Context, MAX_WRITTEN_DATA)) entry->WrittenDataLen = MAX_WRITTEN_DATA;
         } __except(EXCEPTION_EXECUTE_HANDLER) {}
     }
     STAMP_THREAD_TARGET(ThreadHandle)
-    LOG_EVENT_END(g_SSN_NtSetCtx)
+    LOG_EVENT_END(g_SSN_NtSetCtx, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtGetContextThread(HANDLE, PVOID)
 NTSTATUS HookedNtGetCtx(HANDLE ThreadHandle, PVOID Context) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtGetContextThread_t)g_OrigAddr_NtGetCtx)(ThreadHandle, Context);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ThreadHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)Context;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ThreadHandle;
+    entry->Param2 = (ULONG64)Context;
     STAMP_THREAD_TARGET(ThreadHandle)
-    LOG_EVENT_END(g_SSN_NtGetCtx)
+    LOG_EVENT_END(g_SSN_NtGetCtx, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -1560,34 +1653,37 @@ NTSTATUS HookedNtGetCtx(HANDLE ThreadHandle, PVOID Context) {
 
 // NTSTATUS NtLoadDriver(PUNICODE_STRING)
 NTSTATUS HookedNtLoadDrv(PUNICODE_STRING DriverServiceName) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtLoadDriver_t)g_OrigAddr_NtLoadDrv)(DriverServiceName);
     // Driver-audit auto-select: queue the service key for resolution when the
     // loader is a tracked PID (mode 2). No-op otherwise.
     DaOnLoadDriverRequest(DriverServiceName);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)DriverServiceName;
-    CopyStringSafe(logBuf->Entries[index].DataPayload, DriverServiceName);
-    LOG_EVENT_END(g_SSN_NtLoadDrv)
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)DriverServiceName;
+    CopyStringSafe(entry->DataPayload, DriverServiceName);
+    LOG_EVENT_END(g_SSN_NtLoadDrv, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtDuplicateObject(HANDLE, HANDLE, HANDLE, PHANDLE, ACCESS_MASK, ULONG, ULONG)
 NTSTATUS HookedNtDupObj(HANDLE SourceProcessHandle, HANDLE SourceHandle, HANDLE TargetProcessHandle, PHANDLE TargetHandle, ACCESS_MASK DesiredAccess, ULONG HandleAttributes, ULONG Options) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtDuplicateObject_t)g_OrigAddr_NtDupObj)(SourceProcessHandle, SourceHandle, TargetProcessHandle, TargetHandle, DesiredAccess, HandleAttributes, Options);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)SourceProcessHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)SourceHandle;
-    logBuf->Entries[index].Param3 = (ULONG64)TargetProcessHandle;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)SourceProcessHandle;
+    entry->Param2 = (ULONG64)SourceHandle;
+    entry->Param3 = (ULONG64)TargetProcessHandle;
     // Param4 is the PHANDLE output — store the dereferenced result handle
     // (matches the field name "TargetHandle"). The pointer itself is dropped.
-    logBuf->Entries[index].Param5 = (ULONG64)DesiredAccess;
-    logBuf->Entries[index].Param6 = (ULONG64)HandleAttributes;
-    logBuf->Entries[index].Param7 = (ULONG64)Options;
+    entry->Param5 = (ULONG64)DesiredAccess;
+    entry->Param6 = (ULONG64)HandleAttributes;
+    entry->Param7 = (ULONG64)Options;
     if (NT_SUCCESS(status) && TargetHandle) {
         __try {
             HANDLE outH = *TargetHandle;
-            logBuf->Entries[index].Param4 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param4 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
         } __except(1){}
     }
     STAMP_PROC_TARGET(TargetProcessHandle)
@@ -1595,89 +1691,99 @@ NTSTATUS HookedNtDupObj(HANDLE SourceProcessHandle, HANDLE SourceHandle, HANDLE 
     // covers the common "duplicate one of my own handles" case (the cross-
     // process variant would require KeStackAttachProcess which we skip).
     if (SourceProcessHandle == NtCurrentProcess()) {
-        ResolveHandleNameKernel(SourceHandle, logBuf->Entries[index].DataPayload, MAX_PAYLOAD);
+        ResolveHandleNameKernel(SourceHandle, entry->DataPayload, MAX_PAYLOAD);
     }
-    LOG_EVENT_END(g_SSN_NtDupObj)
+    LOG_EVENT_END(g_SSN_NtDupObj, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtSuspendThread(HANDLE, PULONG)
 NTSTATUS HookedNtSuspend(HANDLE ThreadHandle, PULONG PreviousSuspendCount) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtSuspendThread_t)g_OrigAddr_NtSuspend)(ThreadHandle, PreviousSuspendCount);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ThreadHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)PreviousSuspendCount;
-    if (PreviousSuspendCount) { __try { logBuf->Entries[index].Returns.PreviousSuspendCount = (ULONG64)*PreviousSuspendCount; } __except(1){} }
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ThreadHandle;
+    entry->Param2 = (ULONG64)PreviousSuspendCount;
+    if (PreviousSuspendCount) { __try { entry->Returns.PreviousSuspendCount = (ULONG64)*PreviousSuspendCount; } __except(1){} }
     STAMP_THREAD_TARGET(ThreadHandle)
-    LOG_EVENT_END(g_SSN_NtSuspend)
+    LOG_EVENT_END(g_SSN_NtSuspend, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtResumeThread(HANDLE, PULONG)
 NTSTATUS HookedNtResume(HANDLE ThreadHandle, PULONG PreviousSuspendCount) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtResumeThread_t)g_OrigAddr_NtResume)(ThreadHandle, PreviousSuspendCount);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ThreadHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)PreviousSuspendCount;
-    if (PreviousSuspendCount) { __try { logBuf->Entries[index].Returns.PreviousSuspendCount = (ULONG64)*PreviousSuspendCount; } __except(1){} }
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ThreadHandle;
+    entry->Param2 = (ULONG64)PreviousSuspendCount;
+    if (PreviousSuspendCount) { __try { entry->Returns.PreviousSuspendCount = (ULONG64)*PreviousSuspendCount; } __except(1){} }
     STAMP_THREAD_TARGET(ThreadHandle)
-    LOG_EVENT_END(g_SSN_NtResume)
+    LOG_EVENT_END(g_SSN_NtResume, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtAlertResumeThread(HANDLE, PULONG)
 NTSTATUS HookedNtAlertResume(HANDLE ThreadHandle, PULONG PreviousSuspendCount) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtAlertResumeThread_t)g_OrigAddr_NtAlertResume)(ThreadHandle, PreviousSuspendCount);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ThreadHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)PreviousSuspendCount;
-    if (PreviousSuspendCount) { __try { logBuf->Entries[index].Returns.PreviousSuspendCount = (ULONG64)*PreviousSuspendCount; } __except(1){} }
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ThreadHandle;
+    entry->Param2 = (ULONG64)PreviousSuspendCount;
+    if (PreviousSuspendCount) { __try { entry->Returns.PreviousSuspendCount = (ULONG64)*PreviousSuspendCount; } __except(1){} }
     STAMP_THREAD_TARGET(ThreadHandle)
-    LOG_EVENT_END(g_SSN_NtAlertResume)
+    LOG_EVENT_END(g_SSN_NtAlertResume, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtQuerySystemInformation(ULONG, PVOID, ULONG, PULONG)
 NTSTATUS HookedNtQuerySys(ULONG SystemInformationClass, PVOID SystemInformation, ULONG SystemInformationLength, PULONG ReturnLength) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtQuerySystemInformation_t)g_OrigAddr_NtQuerySys)(SystemInformationClass, SystemInformation, SystemInformationLength, ReturnLength);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)SystemInformationClass;
-    logBuf->Entries[index].Param2 = (ULONG64)SystemInformation;
-    logBuf->Entries[index].Param3 = (ULONG64)SystemInformationLength;
-    logBuf->Entries[index].Param4 = (ULONG64)ReturnLength;
-    logBuf->Entries[index].Returns.SystemInformationClass = (ULONG64)SystemInformationClass;
-    if (ReturnLength) { __try { logBuf->Entries[index].Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
-    LOG_EVENT_END(g_SSN_NtQuerySys)
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, TRUE)
+    entry->Param1 = (ULONG64)SystemInformationClass;
+    entry->Param2 = (ULONG64)SystemInformation;
+    entry->Param3 = (ULONG64)SystemInformationLength;
+    entry->Param4 = (ULONG64)ReturnLength;
+    entry->Returns.SystemInformationClass = (ULONG64)SystemInformationClass;
+    if (ReturnLength) { __try { entry->Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
+    LOG_EVENT_END(g_SSN_NtQuerySys, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtMapViewOfSection(HANDLE, HANDLE, PVOID*, ULONG_PTR, SIZE_T, PLARGE_INTEGER, PSIZE_T, ULONG, ULONG, ULONG)
 // 10 args -> first 8 in Param1..8, AllocationType + Win32Protect spill into Returns.
 NTSTATUS HookedNtMapView(HANDLE SectionHandle, HANDLE ProcessHandle, PVOID *BaseAddress, ULONG_PTR ZeroBits, SIZE_T CommitSize, PLARGE_INTEGER SectionOffset, PSIZE_T ViewSize, ULONG InheritDisposition, ULONG AllocationType, ULONG Win32Protect) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtMapViewOfSection_t)g_OrigAddr_NtMapView)(SectionHandle, ProcessHandle, BaseAddress, ZeroBits, CommitSize, SectionOffset, ViewSize, InheritDisposition, AllocationType, Win32Protect);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)SectionHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param3 = (ULONG64)BaseAddress;
-    logBuf->Entries[index].Param4 = (ULONG64)ZeroBits;
-    logBuf->Entries[index].Param5 = (ULONG64)CommitSize;
-    logBuf->Entries[index].Param6 = (ULONG64)SectionOffset;
-    logBuf->Entries[index].Param7 = (ULONG64)ViewSize;
-    logBuf->Entries[index].Param8 = (ULONG64)InheritDisposition;
-    if (BaseAddress) { __try { logBuf->Entries[index].Returns.BaseAddress = (ULONG64)*BaseAddress; } __except(1){} }
-    if (ViewSize)    { __try { logBuf->Entries[index].Returns.ViewSize    = (ULONG64)*ViewSize;    } __except(1){} }
-    logBuf->Entries[index].Returns.ZeroBits           = (ULONG64)ZeroBits;
-    logBuf->Entries[index].Returns.CommitSize         = (ULONG64)CommitSize;
-    logBuf->Entries[index].Returns.InheritDisposition = (ULONG64)InheritDisposition;
-    logBuf->Entries[index].Returns.AllocationType2    = (ULONG64)AllocationType;
-    logBuf->Entries[index].Returns.Win32Protect       = (ULONG64)Win32Protect;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)SectionHandle;
+    entry->Param2 = (ULONG64)ProcessHandle;
+    entry->Param3 = (ULONG64)BaseAddress;
+    entry->Param4 = (ULONG64)ZeroBits;
+    entry->Param5 = (ULONG64)CommitSize;
+    entry->Param6 = (ULONG64)SectionOffset;
+    entry->Param7 = (ULONG64)ViewSize;
+    entry->Param8 = (ULONG64)InheritDisposition;
+    if (BaseAddress) { __try { entry->Returns.BaseAddress = (ULONG64)*BaseAddress; } __except(1){} }
+    if (ViewSize)    { __try { entry->Returns.ViewSize    = (ULONG64)*ViewSize;    } __except(1){} }
+    entry->Returns.ZeroBits           = (ULONG64)ZeroBits;
+    entry->Returns.CommitSize         = (ULONG64)CommitSize;
+    entry->Returns.InheritDisposition = (ULONG64)InheritDisposition;
+    entry->Returns.AllocationType2    = (ULONG64)AllocationType;
+    entry->Returns.Win32Protect       = (ULONG64)Win32Protect;
     STAMP_PROC_TARGET(ProcessHandle)
     // Resolve the section's underlying object — for file-backed sections this
     // surfaces the mapped image / data path (e.g. "...\ntdll.dll").
-    ResolveHandleNameKernel(SectionHandle, logBuf->Entries[index].DataPayload, MAX_PAYLOAD);
+    ResolveHandleNameKernel(SectionHandle, entry->DataPayload, MAX_PAYLOAD);
     // Capture first bytes at mapped base for shellcode detection.
     {
-        logBuf->Entries[index].WrittenDataLen = 0;
+        entry->WrittenDataLen = 0;
         if (NT_SUCCESS(status)) {
             PVOID mappedBase = NULL;
             __try { if (BaseAddress) mappedBase = *BaseAddress; } __except(1){}
@@ -1692,217 +1798,242 @@ NTSTATUS HookedNtMapView(HANDLE SectionHandle, HANDLE ProcessHandle, PVOID *Base
                     KAPC_STATE apcState;
                     KeStackAttachProcess(targetEp, &apcState);
                     __try {
-                        RtlCopyMemory(logBuf->Entries[index].WrittenData, mappedBase, MAX_WRITTEN_DATA);
-                        logBuf->Entries[index].WrittenDataLen = MAX_WRITTEN_DATA;
+                        RtlCopyMemory(entry->WrittenData, mappedBase, MAX_WRITTEN_DATA);
+                        entry->WrittenDataLen = MAX_WRITTEN_DATA;
                     } __except(EXCEPTION_EXECUTE_HANDLER) {}
                     KeUnstackDetachProcess(&apcState);
                     ObDereferenceObject(targetEp);
                 } else if (targetEp) {
                     __try {
-                        RtlCopyMemory(logBuf->Entries[index].WrittenData, mappedBase, MAX_WRITTEN_DATA);
-                        logBuf->Entries[index].WrittenDataLen = MAX_WRITTEN_DATA;
+                        RtlCopyMemory(entry->WrittenData, mappedBase, MAX_WRITTEN_DATA);
+                        entry->WrittenDataLen = MAX_WRITTEN_DATA;
                     } __except(EXCEPTION_EXECUTE_HANDLER) {}
                 }
             }
         }
     }
-    LOG_EVENT_END(g_SSN_NtMapView)
+    LOG_EVENT_END(g_SSN_NtMapView, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtUnmapViewOfSection(HANDLE, PVOID)
 NTSTATUS HookedNtUnmapView(HANDLE ProcessHandle, PVOID BaseAddress) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtUnmapViewOfSection_t)g_OrigAddr_NtUnmapView)(ProcessHandle, BaseAddress);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)BaseAddress;
-    logBuf->Entries[index].Returns.BaseAddress = (ULONG64)BaseAddress;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ProcessHandle;
+    entry->Param2 = (ULONG64)BaseAddress;
+    entry->Returns.BaseAddress = (ULONG64)BaseAddress;
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtUnmapView)
+    LOG_EVENT_END(g_SSN_NtUnmapView, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtOpenProcess(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PVOID)
 NTSTATUS HookedNtOpenProcess(PHANDLE ProcessHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, PVOID ClientId) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtOpenProcess_t)g_OrigAddr_NtOpenProcess)(ProcessHandle, DesiredAccess, ObjectAttributes, ClientId);
-    LOG_EVENT_START
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
     // ProcessHandle is a PHANDLE (output) — a user-mode pointer is meaningless
     // to the consumer, so on success we dereference and store the actual
     // opened HANDLE into Param1 (matching the field name "ProcessHandle").
     // The pointer arg itself is dropped.
-    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
-    logBuf->Entries[index].Param3 = (ULONG64)ObjectAttributes;
-    logBuf->Entries[index].Param4 = (ULONG64)ClientId;
+    entry->Param2 = (ULONG64)DesiredAccess;
+    entry->Param3 = (ULONG64)ObjectAttributes;
+    entry->Param4 = (ULONG64)ClientId;
     if (NT_SUCCESS(status) && ProcessHandle) {
         __try {
             HANDLE outH = *ProcessHandle;
-            logBuf->Entries[index].Param1 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param1 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
             STAMP_PROC_TARGET(outH)
         } __except(1){}
     }
-    if (ObjectAttributes) CopyStringSafe(logBuf->Entries[index].DataPayload, ObjectAttributes->ObjectName);
-    LOG_EVENT_END(g_SSN_NtOpenProcess)
+    CopyObjectAttributesNameSafe(entry->DataPayload, ObjectAttributes);
+    LOG_EVENT_END(g_SSN_NtOpenProcess, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtTerminateProcess(HANDLE, NTSTATUS)
 NTSTATUS HookedNtTerminateProcess(HANDLE ProcessHandle, NTSTATUS ExitStatus) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtTerminateProcess_t)g_OrigAddr_NtTerminateProcess)(ProcessHandle, ExitStatus);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)ExitStatus;
-    logBuf->Entries[index].Returns.ExitStatus = (ULONG64)ExitStatus;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ProcessHandle;
+    entry->Param2 = (ULONG64)ExitStatus;
+    entry->Returns.ExitStatus = (ULONG64)ExitStatus;
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtTerminateProcess)
+    LOG_EVENT_END(g_SSN_NtTerminateProcess, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtTerminateThread(HANDLE, NTSTATUS)
 NTSTATUS HookedNtTerminateThread(HANDLE ThreadHandle, NTSTATUS ExitStatus) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtTerminateThread_t)g_OrigAddr_NtTerminateThread)(ThreadHandle, ExitStatus);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ThreadHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)ExitStatus;
-    logBuf->Entries[index].Returns.ExitStatus = (ULONG64)ExitStatus;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ThreadHandle;
+    entry->Param2 = (ULONG64)ExitStatus;
+    entry->Returns.ExitStatus = (ULONG64)ExitStatus;
     STAMP_THREAD_TARGET(ThreadHandle)
-    LOG_EVENT_END(g_SSN_NtTerminateThread)
+    LOG_EVENT_END(g_SSN_NtTerminateThread, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtOpenProcessToken(HANDLE, ULONG, PHANDLE)
 NTSTATUS HookedNtOpenProcessToken(HANDLE ProcessHandle, ULONG DesiredAccess, PHANDLE TokenHandle) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtOpenProcessToken_t)g_OrigAddr_NtOpenProcessToken)(ProcessHandle, DesiredAccess, TokenHandle);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ProcessHandle;
+    entry->Param2 = (ULONG64)DesiredAccess;
     if (NT_SUCCESS(status) && TokenHandle) {
         __try {
             HANDLE outH = *TokenHandle;
-            logBuf->Entries[index].Param3 = (ULONG64)outH;        // resolved TokenHandle
-            logBuf->Entries[index].Returns.TokenHandle = (ULONG64)outH;
+            entry->Param3 = (ULONG64)outH;        // resolved TokenHandle
+            entry->Returns.TokenHandle = (ULONG64)outH;
         } __except(1){}
     }
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtOpenProcessToken)
+    LOG_EVENT_END(g_SSN_NtOpenProcessToken, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtOpenProcessTokenEx(HANDLE, ULONG, ULONG, PHANDLE)
 NTSTATUS HookedNtOpenProcessTokenEx(HANDLE ProcessHandle, ULONG DesiredAccess, ULONG HandleAttributes, PHANDLE TokenHandle) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtOpenProcessTokenEx_t)g_OrigAddr_NtOpenProcessTokenEx)(ProcessHandle, DesiredAccess, HandleAttributes, TokenHandle);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
-    logBuf->Entries[index].Param3 = (ULONG64)HandleAttributes;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ProcessHandle;
+    entry->Param2 = (ULONG64)DesiredAccess;
+    entry->Param3 = (ULONG64)HandleAttributes;
     if (NT_SUCCESS(status) && TokenHandle) {
         __try {
             HANDLE outH = *TokenHandle;
-            logBuf->Entries[index].Param4 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TokenHandle = (ULONG64)outH;
+            entry->Param4 = (ULONG64)outH;
+            entry->Returns.TokenHandle = (ULONG64)outH;
         } __except(1){}
     }
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtOpenProcessTokenEx)
+    LOG_EVENT_END(g_SSN_NtOpenProcessTokenEx, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtOpenThreadToken(HANDLE, ULONG, BOOLEAN, PHANDLE)
 NTSTATUS HookedNtOpenThreadToken(HANDLE ThreadHandle, ULONG DesiredAccess, BOOLEAN OpenAsSelf, PHANDLE TokenHandle) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtOpenThreadToken_t)g_OrigAddr_NtOpenThreadToken)(ThreadHandle, DesiredAccess, OpenAsSelf, TokenHandle);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ThreadHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
-    logBuf->Entries[index].Param3 = (ULONG64)OpenAsSelf;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ThreadHandle;
+    entry->Param2 = (ULONG64)DesiredAccess;
+    entry->Param3 = (ULONG64)OpenAsSelf;
     if (NT_SUCCESS(status) && TokenHandle) {
         __try {
             HANDLE outH = *TokenHandle;
-            logBuf->Entries[index].Param4 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TokenHandle = (ULONG64)outH;
+            entry->Param4 = (ULONG64)outH;
+            entry->Returns.TokenHandle = (ULONG64)outH;
         } __except(1){}
     }
     STAMP_THREAD_TARGET(ThreadHandle)
-    LOG_EVENT_END(g_SSN_NtOpenThreadToken)
+    LOG_EVENT_END(g_SSN_NtOpenThreadToken, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtOpenThreadTokenEx(HANDLE, ULONG, BOOLEAN, ULONG, PHANDLE)
 NTSTATUS HookedNtOpenThreadTokenEx(HANDLE ThreadHandle, ULONG DesiredAccess, BOOLEAN OpenAsSelf, ULONG HandleAttributes, PHANDLE TokenHandle) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtOpenThreadTokenEx_t)g_OrigAddr_NtOpenThreadTokenEx)(ThreadHandle, DesiredAccess, OpenAsSelf, HandleAttributes, TokenHandle);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ThreadHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
-    logBuf->Entries[index].Param3 = (ULONG64)OpenAsSelf;
-    logBuf->Entries[index].Param4 = (ULONG64)HandleAttributes;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ThreadHandle;
+    entry->Param2 = (ULONG64)DesiredAccess;
+    entry->Param3 = (ULONG64)OpenAsSelf;
+    entry->Param4 = (ULONG64)HandleAttributes;
     if (NT_SUCCESS(status) && TokenHandle) {
         __try {
             HANDLE outH = *TokenHandle;
-            logBuf->Entries[index].Param5 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TokenHandle = (ULONG64)outH;
+            entry->Param5 = (ULONG64)outH;
+            entry->Returns.TokenHandle = (ULONG64)outH;
         } __except(1){}
     }
     STAMP_THREAD_TARGET(ThreadHandle)
-    LOG_EVENT_END(g_SSN_NtOpenThreadTokenEx)
+    LOG_EVENT_END(g_SSN_NtOpenThreadTokenEx, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtSetInformationProcess(HANDLE, ULONG, PVOID, ULONG)
 NTSTATUS HookedNtSetInfoProcess(HANDLE ProcessHandle, ULONG ProcessInformationClass, PVOID ProcessInformation, ULONG ProcessInformationLength) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtSetInformationProcess_t)g_OrigAddr_NtSetInfoProcess)(ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)ProcessInformationClass;
-    logBuf->Entries[index].Param3 = (ULONG64)ProcessInformation;
-    logBuf->Entries[index].Param4 = (ULONG64)ProcessInformationLength;
-    logBuf->Entries[index].Returns.ProcessInformationClass = (ULONG64)ProcessInformationClass;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ProcessHandle;
+    entry->Param2 = (ULONG64)ProcessInformationClass;
+    entry->Param3 = (ULONG64)ProcessInformation;
+    entry->Param4 = (ULONG64)ProcessInformationLength;
+    entry->Returns.ProcessInformationClass = (ULONG64)ProcessInformationClass;
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtSetInfoProcess)
+    LOG_EVENT_END(g_SSN_NtSetInfoProcess, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtQueryInformationProcess(HANDLE, ULONG, PVOID, ULONG, PULONG)
 NTSTATUS HookedNtQueryInfoProcess(HANDLE ProcessHandle, ULONG ProcessInformationClass, PVOID ProcessInformation, ULONG ProcessInformationLength, PULONG ReturnLength) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtQueryInformationProcess_t)g_OrigAddr_NtQueryInfoProcess)(ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength, ReturnLength);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)ProcessInformationClass;
-    logBuf->Entries[index].Param3 = (ULONG64)ProcessInformation;
-    logBuf->Entries[index].Param4 = (ULONG64)ProcessInformationLength;
-    logBuf->Entries[index].Param5 = (ULONG64)ReturnLength;
-    logBuf->Entries[index].Returns.ProcessInformationClass = (ULONG64)ProcessInformationClass;
-    if (ReturnLength) { __try { logBuf->Entries[index].Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, TRUE)
+    entry->Param1 = (ULONG64)ProcessHandle;
+    entry->Param2 = (ULONG64)ProcessInformationClass;
+    entry->Param3 = (ULONG64)ProcessInformation;
+    entry->Param4 = (ULONG64)ProcessInformationLength;
+    entry->Param5 = (ULONG64)ReturnLength;
+    entry->Returns.ProcessInformationClass = (ULONG64)ProcessInformationClass;
+    if (ReturnLength) { __try { entry->Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtQueryInfoProcess)
+    LOG_EVENT_END(g_SSN_NtQueryInfoProcess, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtSetInformationThread(HANDLE, ULONG, PVOID, ULONG)
 NTSTATUS HookedNtSetInfoThread(HANDLE ThreadHandle, ULONG ThreadInformationClass, PVOID ThreadInformation, ULONG ThreadInformationLength) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtSetInformationThread_t)g_OrigAddr_NtSetInfoThread)(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ThreadHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)ThreadInformationClass;
-    logBuf->Entries[index].Param3 = (ULONG64)ThreadInformation;
-    logBuf->Entries[index].Param4 = (ULONG64)ThreadInformationLength;
-    logBuf->Entries[index].Returns.ThreadInformationClass = (ULONG64)ThreadInformationClass;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ThreadHandle;
+    entry->Param2 = (ULONG64)ThreadInformationClass;
+    entry->Param3 = (ULONG64)ThreadInformation;
+    entry->Param4 = (ULONG64)ThreadInformationLength;
+    entry->Returns.ThreadInformationClass = (ULONG64)ThreadInformationClass;
     STAMP_THREAD_TARGET(ThreadHandle)
-    LOG_EVENT_END(g_SSN_NtSetInfoThread)
+    LOG_EVENT_END(g_SSN_NtSetInfoThread, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtQueryInformationThread(HANDLE, ULONG, PVOID, ULONG, PULONG)
 NTSTATUS HookedNtQueryInfoThread(HANDLE ThreadHandle, ULONG ThreadInformationClass, PVOID ThreadInformation, ULONG ThreadInformationLength, PULONG ReturnLength) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtQueryInformationThread_t)g_OrigAddr_NtQueryInfoThread)(ThreadHandle, ThreadInformationClass, ThreadInformation, ThreadInformationLength, ReturnLength);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ThreadHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)ThreadInformationClass;
-    logBuf->Entries[index].Param3 = (ULONG64)ThreadInformation;
-    logBuf->Entries[index].Param4 = (ULONG64)ThreadInformationLength;
-    logBuf->Entries[index].Param5 = (ULONG64)ReturnLength;
-    logBuf->Entries[index].Returns.ThreadInformationClass = (ULONG64)ThreadInformationClass;
-    if (ReturnLength) { __try { logBuf->Entries[index].Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, TRUE)
+    entry->Param1 = (ULONG64)ThreadHandle;
+    entry->Param2 = (ULONG64)ThreadInformationClass;
+    entry->Param3 = (ULONG64)ThreadInformation;
+    entry->Param4 = (ULONG64)ThreadInformationLength;
+    entry->Param5 = (ULONG64)ReturnLength;
+    entry->Returns.ThreadInformationClass = (ULONG64)ThreadInformationClass;
+    if (ReturnLength) { __try { entry->Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
     STAMP_THREAD_TARGET(ThreadHandle)
-    LOG_EVENT_END(g_SSN_NtQueryInfoThread)
+    LOG_EVENT_END(g_SSN_NtQueryInfoThread, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -1913,6 +2044,7 @@ NTSTATUS HookedNtQueryInfoThread(HANDLE ThreadHandle, ULONG ThreadInformationCla
 // Also evicts the (caller_pid, handle) entry from the cache so the same
 // handle value reused for a different object never returns a stale name.
 NTSTATUS HookedNtClose(HANDLE Handle) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     UCHAR resolvedName[MAX_PAYLOAD] = { 0 };
     ULONG callerPid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
     BOOLEAN tracked = IsTrackedPid(callerPid);
@@ -1924,10 +2056,11 @@ NTSTATUS HookedNtClose(HANDLE Handle) {
     // (now-invalid) cache entry consistently. Cheap whether tracked or not.
     HandleCacheInvalidate(callerPid, (ULONG_PTR)Handle);
 
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)Handle;
-    if (resolvedName[0]) CopyAsciiToPayload(logBuf->Entries[index].DataPayload, resolvedName);
-    LOG_EVENT_END(g_SSN_NtClose)
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, TRUE)
+    entry->Param1 = (ULONG64)Handle;
+    if (resolvedName[0]) CopyAsciiToPayload(entry->DataPayload, resolvedName);
+    LOG_EVENT_END(g_SSN_NtClose, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -1942,40 +2075,46 @@ NTSTATUS HookedNtCreateThreadEx(PHANDLE ThreadHandle, ACCESS_MASK DesiredAccess,
                                 PVOID StartRoutine, PVOID Argument, ULONG CreateFlags,
                                 SIZE_T ZeroBits, SIZE_T StackSize, SIZE_T MaximumStackSize,
                                 PVOID AttributeList) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtCreateThreadEx_t)g_OrigAddr_NtCreateThreadEx)(
         ThreadHandle, DesiredAccess, ObjectAttributes, ProcessHandle,
         StartRoutine, Argument, CreateFlags, ZeroBits, StackSize, MaximumStackSize, AttributeList);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
-    logBuf->Entries[index].Param3 = (ULONG64)ObjectAttributes;
-    logBuf->Entries[index].Param4 = (ULONG64)ProcessHandle;
-    logBuf->Entries[index].Param5 = (ULONG64)StartRoutine;
-    logBuf->Entries[index].Param6 = (ULONG64)Argument;
-    logBuf->Entries[index].Param7 = (ULONG64)CreateFlags;
-    logBuf->Entries[index].Param8 = (ULONG64)StackSize;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param2 = (ULONG64)DesiredAccess;
+    entry->Param3 = (ULONG64)ObjectAttributes;
+    entry->Param4 = (ULONG64)ProcessHandle;
+    entry->Param5 = (ULONG64)StartRoutine;
+    entry->Param6 = (ULONG64)Argument;
+    entry->Param7 = (ULONG64)CreateFlags;
+    entry->Param8 = (ULONG64)StackSize;
     if (NT_SUCCESS(status) && ThreadHandle) {
         __try {
             HANDLE outH = *ThreadHandle;
-            logBuf->Entries[index].Param1 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param1 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
         } __except(1){}
     }
     // Resolve which process the new thread is being created in. Same-process
     // case (NtCurrentProcess) resolves to caller; remote injection resolves
     // to the victim and auto-tracks it via STAMP_PROC_TARGET.
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtCreateThreadEx)
+    LOG_EVENT_END(g_SSN_NtCreateThreadEx, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtDelayExecution(BOOLEAN, PLARGE_INTEGER)
 NTSTATUS HookedNtDelayExecution(BOOLEAN Alertable, PLARGE_INTEGER DelayInterval) {
+    InterlockedIncrement(&g_ActiveHookCalls);
+    InterlockedIncrement(&g_ActiveBlockingCalls);
     NTSTATUS status = ((NtDelayExecution_t)g_OrigAddr_NtDelayExecution)(Alertable, DelayInterval);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)Alertable;
-    logBuf->Entries[index].Param2 = (ULONG64)DelayInterval;
-    if (DelayInterval) { __try { logBuf->Entries[index].Param3 = (ULONG64)DelayInterval->QuadPart; } __except(1){} }
-    LOG_EVENT_END(g_SSN_NtDelayExecution)
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)Alertable;
+    entry->Param2 = (ULONG64)DelayInterval;
+    if (DelayInterval) { __try { entry->Param3 = (ULONG64)DelayInterval->QuadPart; } __except(1){} }
+    LOG_EVENT_END(g_SSN_NtDelayExecution, FALSE)
+    InterlockedDecrement(&g_ActiveBlockingCalls);
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -1985,31 +2124,32 @@ NTSTATUS HookedNtDelayExecution(BOOLEAN Alertable, PLARGE_INTEGER DelayInterval)
 NTSTATUS HookedNtCreateSection(PHANDLE SectionHandle, ACCESS_MASK DesiredAccess,
                                 POBJECT_ATTRIBUTES ObjectAttributes, PLARGE_INTEGER MaximumSize,
                                 ULONG SectionPageProtection, ULONG AllocationAttributes, HANDLE FileHandle) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtCreateSection_t)g_OrigAddr_NtCreateSection)(SectionHandle, DesiredAccess, ObjectAttributes, MaximumSize, SectionPageProtection, AllocationAttributes, FileHandle);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
-    logBuf->Entries[index].Param3 = (ULONG64)ObjectAttributes;
-    if (MaximumSize) { __try { logBuf->Entries[index].Param4 = (ULONG64)MaximumSize->QuadPart; } __except(1){} }
-    logBuf->Entries[index].Param5 = (ULONG64)SectionPageProtection;
-    logBuf->Entries[index].Param6 = (ULONG64)AllocationAttributes;
-    logBuf->Entries[index].Param7 = (ULONG64)FileHandle;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param2 = (ULONG64)DesiredAccess;
+    entry->Param3 = (ULONG64)ObjectAttributes;
+    if (MaximumSize) { __try { entry->Param4 = (ULONG64)MaximumSize->QuadPart; } __except(1){} }
+    entry->Param5 = (ULONG64)SectionPageProtection;
+    entry->Param6 = (ULONG64)AllocationAttributes;
+    entry->Param7 = (ULONG64)FileHandle;
     if (NT_SUCCESS(status) && SectionHandle) {
         __try {
             HANDLE outH = *SectionHandle;
-            logBuf->Entries[index].Param1 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param1 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
         } __except(1){}
     }
-    logBuf->Entries[index].Returns.Win32Protect = (ULONG64)SectionPageProtection;
-    logBuf->Entries[index].Returns.AllocationType = (ULONG64)AllocationAttributes;
-    if (MaximumSize) { __try { logBuf->Entries[index].Returns.ViewSize = (ULONG64)MaximumSize->QuadPart; } __except(1){} }
+    entry->Returns.Win32Protect = (ULONG64)SectionPageProtection;
+    entry->Returns.AllocationType = (ULONG64)AllocationAttributes;
+    if (MaximumSize) { __try { entry->Returns.ViewSize = (ULONG64)MaximumSize->QuadPart; } __except(1){} }
     // Surface section object name or backing file path
-    if (ObjectAttributes && ObjectAttributes->ObjectName) {
-        CopyStringSafe(logBuf->Entries[index].DataPayload, ObjectAttributes->ObjectName);
-    } else {
-        StampHandleName(FileHandle, logBuf->Entries[index].DataPayload);
+    CopyObjectAttributesNameSafe(entry->DataPayload, ObjectAttributes);
+    if (!entry->DataPayload[0]) {
+        StampHandleName(FileHandle, entry->DataPayload);
     }
-    LOG_EVENT_END(g_SSN_NtCreateSection)
+    LOG_EVENT_END(g_SSN_NtCreateSection, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2017,21 +2157,21 @@ NTSTATUS HookedNtCreateSection(PHANDLE SectionHandle, ACCESS_MASK DesiredAccess,
 // Opening an existing section — used when mapping \KnownDlls\* or named sections.
 NTSTATUS HookedNtOpenSection(PHANDLE SectionHandle, ACCESS_MASK DesiredAccess,
                              POBJECT_ATTRIBUTES ObjectAttributes) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtOpenSection_t)g_OrigAddr_NtOpenSection)(SectionHandle, DesiredAccess, ObjectAttributes);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
-    logBuf->Entries[index].Param3 = (ULONG64)ObjectAttributes;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param2 = (ULONG64)DesiredAccess;
+    entry->Param3 = (ULONG64)ObjectAttributes;
     if (NT_SUCCESS(status) && SectionHandle) {
         __try {
             HANDLE outH = *SectionHandle;
-            logBuf->Entries[index].Param1 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param1 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
         } __except(1){}
     }
-    if (ObjectAttributes && ObjectAttributes->ObjectName) {
-        CopyStringSafe(logBuf->Entries[index].DataPayload, ObjectAttributes->ObjectName);
-    }
-    LOG_EVENT_END(g_SSN_NtOpenSection)
+    CopyObjectAttributesNameSafe(entry->DataPayload, ObjectAttributes);
+    LOG_EVENT_END(g_SSN_NtOpenSection, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2042,32 +2182,32 @@ NTSTATUS HookedNtCreateProcessEx(PHANDLE ProcessHandle, ACCESS_MASK DesiredAcces
                                   POBJECT_ATTRIBUTES ObjectAttributes, HANDLE ParentProcess,
                                   ULONG Flags, HANDLE SectionHandle,
                                   HANDLE DebugPort, HANDLE ExceptionPort, ULONG InheritFlags) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtCreateProcessEx_t)g_OrigAddr_NtCreateProcessEx)(ProcessHandle, DesiredAccess, ObjectAttributes, ParentProcess, Flags, SectionHandle, DebugPort, ExceptionPort, InheritFlags);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
-    logBuf->Entries[index].Param3 = (ULONG64)ObjectAttributes;
-    logBuf->Entries[index].Param4 = (ULONG64)ParentProcess;
-    logBuf->Entries[index].Param5 = (ULONG64)Flags;
-    logBuf->Entries[index].Param6 = (ULONG64)SectionHandle;
-    logBuf->Entries[index].Param7 = (ULONG64)DebugPort;
-    logBuf->Entries[index].Param8 = (ULONG64)ExceptionPort;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param2 = (ULONG64)DesiredAccess;
+    entry->Param3 = (ULONG64)ObjectAttributes;
+    entry->Param4 = (ULONG64)ParentProcess;
+    entry->Param5 = (ULONG64)Flags;
+    entry->Param6 = (ULONG64)SectionHandle;
+    entry->Param7 = (ULONG64)DebugPort;
+    entry->Param8 = (ULONG64)ExceptionPort;
     if (NT_SUCCESS(status) && ProcessHandle) {
         __try {
             HANDLE outH = *ProcessHandle;
-            logBuf->Entries[index].Param1 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param1 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
         } __except(1){}
     }
-    logBuf->Entries[index].Returns.ProcessInformationClass = (ULONG64)InheritFlags;
+    entry->Returns.ProcessInformationClass = (ULONG64)InheritFlags;
     // Resolve parent process for auto-tracking
     STAMP_PROC_TARGET(ParentProcess)
     // Surface the section's backing file (the PE being mapped) or ObjectAttributes name
     if (SectionHandle && SectionHandle != NtCurrentProcess()) {
-        ResolveHandleNameKernel(SectionHandle, logBuf->Entries[index].DataPayload, MAX_PAYLOAD);
-    } else if (ObjectAttributes && ObjectAttributes->ObjectName) {
-        CopyStringSafe(logBuf->Entries[index].DataPayload, ObjectAttributes->ObjectName);
-    }
-    LOG_EVENT_END(g_SSN_NtCreateProcessEx)
+        ResolveHandleNameKernel(SectionHandle, entry->DataPayload, MAX_PAYLOAD);
+    } else CopyObjectAttributesNameSafe(entry->DataPayload, ObjectAttributes);
+    LOG_EVENT_END(g_SSN_NtCreateProcessEx, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2096,17 +2236,18 @@ NTSTATUS HookedNtCreateUserProcess(
         ProcessHandle, ThreadHandle, ProcessDesiredAccess, ThreadDesiredAccess,
         ProcessObjectAttributes, ThreadObjectAttributes, ProcessFlags, ThreadFlags,
         ProcessParameters, CreateInfo, AttributeList);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param3 = (ULONG64)ProcessDesiredAccess;
-    logBuf->Entries[index].Param4 = (ULONG64)ThreadDesiredAccess;
-    logBuf->Entries[index].Param5 = (ULONG64)ProcessFlags;
-    logBuf->Entries[index].Param6 = (ULONG64)ThreadFlags;
-    logBuf->Entries[index].Param7 = (ULONG64)ProcessParameters;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param3 = (ULONG64)ProcessDesiredAccess;
+    entry->Param4 = (ULONG64)ThreadDesiredAccess;
+    entry->Param5 = (ULONG64)ProcessFlags;
+    entry->Param6 = (ULONG64)ThreadFlags;
+    entry->Param7 = (ULONG64)ProcessParameters;
     if (NT_SUCCESS(status) && ProcessHandle) {
+    InterlockedIncrement(&g_ActiveHookCalls);
         __try {
             HANDLE outH = *ProcessHandle;
-            logBuf->Entries[index].Param1 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param1 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
             // Resolve the new process handle so TargetProcessId / TargetImageName
             // light up — AUTO_TRACK_TARGET inside this macro promotes the child
             // to TrackedPids regardless of the broken ProcessNotify path.
@@ -2116,7 +2257,7 @@ NTSTATUS HookedNtCreateUserProcess(
     if (NT_SUCCESS(status) && ThreadHandle) {
         __try {
             HANDLE outT = *ThreadHandle;
-            logBuf->Entries[index].Param2 = (ULONG64)outT;
+            entry->Param2 = (ULONG64)outT;
         } __except(1){}
     }
     // Read CommandLine out of the user-mode RTL_USER_PROCESS_PARAMETERS buffer.
@@ -2129,16 +2270,16 @@ NTSTATUS HookedNtCreateUserProcess(
             PWCHAR cmdBuf = *(PWCHAR*)(pParams + 0x78);
             if (cmdBuf && cmdLen > 0) {
                 USHORT wchars = cmdLen / sizeof(WCHAR);
-                ULONG cap = (ULONG)sizeof(logBuf->Entries[index].DataPayload) - 1;
+                ULONG cap = (ULONG)sizeof(entry->DataPayload) - 1;
                 if (wchars > cap) wchars = (USHORT)cap;
                 for (USHORT i = 0; i < wchars; i++) {
                     WCHAR w = cmdBuf[i];
                     UCHAR c;
                     if (w < 0x20 || w >= 0x7F) c = (w == 0x09) ? ' ' : '.';
                     else c = (UCHAR)w;
-                    logBuf->Entries[index].DataPayload[i] = c;
+                    entry->DataPayload[i] = c;
                 }
-                logBuf->Entries[index].DataPayload[wchars] = 0;
+                entry->DataPayload[wchars] = 0;
             }
             // ImagePathName at +0x60 → stamp into WrittenData (we already use
             // DataPayload for the command line). USHORT len @ +0x60, PWCHAR
@@ -2154,87 +2295,92 @@ NTSTATUS HookedNtCreateUserProcess(
                     UCHAR c;
                     if (w < 0x20 || w >= 0x7F) c = '.';
                     else c = (UCHAR)w;
-                    logBuf->Entries[index].WrittenData[i] = c;
+                    entry->WrittenData[i] = c;
                 }
-                logBuf->Entries[index].WrittenData[wchars] = 0;
-                logBuf->Entries[index].WrittenDataLen = (USHORT)(wchars + 1);
+                entry->WrittenData[wchars] = 0;
+                entry->WrittenDataLen = (USHORT)(wchars + 1);
             }
         } __except(EXCEPTION_EXECUTE_HANDLER) {}
     }
-    LOG_EVENT_END(g_SSN_NtCreateUserProcess)
+    LOG_EVENT_END(g_SSN_NtCreateUserProcess, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtAddAtom(PWSTR, ULONG, PRTL_ATOM)
 NTSTATUS HookedNtAddAtom(PWSTR AtomName, ULONG AtomNameLength, PRTL_ATOM Atom) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtAddAtom_t)g_OrigAddr_NtAddAtom)(AtomName, AtomNameLength, Atom);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)AtomName;
-    logBuf->Entries[index].Param2 = (ULONG64)AtomNameLength;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)AtomName;
+    entry->Param2 = (ULONG64)AtomNameLength;
     if (NT_SUCCESS(status) && Atom) {
-        __try { logBuf->Entries[index].Param3 = (ULONG64)*Atom; } __except(1){}
+        __try { entry->Param3 = (ULONG64)*Atom; } __except(1){}
     }
     // Capture atom name bytes into WrittenData and ASCII name into DataPayload
     if (AtomName && AtomNameLength > 0) {
         __try {
             ULONG byteLen = AtomNameLength;
             if (byteLen > MAX_WRITTEN_DATA) byteLen = MAX_WRITTEN_DATA;
-            RtlCopyMemory(logBuf->Entries[index].WrittenData, AtomName, byteLen);
-            logBuf->Entries[index].WrittenDataLen = (USHORT)byteLen;
+            if (SafeCopyFromUser(entry->WrittenData, AtomName, byteLen)) entry->WrittenDataLen = (USHORT)byteLen;
             ULONG charCount = (AtomNameLength / sizeof(WCHAR));
             if (charCount > MAX_PAYLOAD - 1) charCount = MAX_PAYLOAD - 1;
             for (ULONG i = 0; i < charCount; i++)
-                logBuf->Entries[index].DataPayload[i] = (UCHAR)AtomName[i];
-            logBuf->Entries[index].DataPayload[charCount] = '\0';
+                entry->DataPayload[i] = (UCHAR)AtomName[i];
+            entry->DataPayload[charCount] = '\0';
         } __except(EXCEPTION_EXECUTE_HANDLER) {}
     }
-    LOG_EVENT_END(g_SSN_NtAddAtom)
+    LOG_EVENT_END(g_SSN_NtAddAtom, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtQueryInformationAtom(RTL_ATOM, ULONG, PVOID, ULONG, PULONG)
 NTSTATUS HookedNtQueryInfoAtom(RTL_ATOM Atom, ULONG AtomInfoClass, PVOID AtomInfo, ULONG AtomInfoLength, PULONG ReturnLength) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtQueryInformationAtom_t)g_OrigAddr_NtQueryInfoAtom)(Atom, AtomInfoClass, AtomInfo, AtomInfoLength, ReturnLength);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)Atom;
-    logBuf->Entries[index].Param2 = (ULONG64)AtomInfoClass;
-    logBuf->Entries[index].Param3 = (ULONG64)AtomInfoLength;
-    if (ReturnLength) { __try { logBuf->Entries[index].Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)Atom;
+    entry->Param2 = (ULONG64)AtomInfoClass;
+    entry->Param3 = (ULONG64)AtomInfoLength;
+    if (ReturnLength) { __try { entry->Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
     // Capture returned atom info buffer
     if (NT_SUCCESS(status) && AtomInfo && AtomInfoLength > 0) {
         __try {
             ULONG copyLen = AtomInfoLength;
             if (copyLen > MAX_WRITTEN_DATA) copyLen = MAX_WRITTEN_DATA;
-            RtlCopyMemory(logBuf->Entries[index].WrittenData, AtomInfo, copyLen);
-            logBuf->Entries[index].WrittenDataLen = (USHORT)copyLen;
+            if (SafeCopyFromUser(entry->WrittenData, AtomInfo, copyLen)) entry->WrittenDataLen = (USHORT)copyLen;
         } __except(EXCEPTION_EXECUTE_HANDLER) {}
     }
-    LOG_EVENT_END(g_SSN_NtQueryInfoAtom)
+    LOG_EVENT_END(g_SSN_NtQueryInfoAtom, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtOpenThread(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PCLIENT_ID)
 NTSTATUS HookedNtOpenThread(PHANDLE ThreadHandle, ACCESS_MASK DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, PCLIENT_ID ClientId) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtOpenThread_t)g_OrigAddr_NtOpenThread)(ThreadHandle, DesiredAccess, ObjectAttributes, ClientId);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
-    logBuf->Entries[index].Param3 = (ULONG64)ObjectAttributes;
-    logBuf->Entries[index].Param4 = (ULONG64)ClientId;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param2 = (ULONG64)DesiredAccess;
+    entry->Param3 = (ULONG64)ObjectAttributes;
+    entry->Param4 = (ULONG64)ClientId;
     if (ClientId) {
         __try {
-            logBuf->Entries[index].Param5 = (ULONG64)ClientId->UniqueProcess;
-            logBuf->Entries[index].Param6 = (ULONG64)ClientId->UniqueThread;
+            entry->Param5 = (ULONG64)ClientId->UniqueProcess;
+            entry->Param6 = (ULONG64)ClientId->UniqueThread;
         } __except(1){}
     }
     if (NT_SUCCESS(status) && ThreadHandle) {
         __try {
             HANDLE outH = *ThreadHandle;
-            logBuf->Entries[index].Param1 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param1 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
         } __except(1){}
     }
-    if (ObjectAttributes) CopyStringSafe(logBuf->Entries[index].DataPayload, ObjectAttributes->ObjectName);
-    LOG_EVENT_END(g_SSN_NtOpenThread)
+    CopyObjectAttributesNameSafe(entry->DataPayload, ObjectAttributes);
+    LOG_EVENT_END(g_SSN_NtOpenThread, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2246,25 +2392,29 @@ NTSTATUS HookedNtOpenThread(PHANDLE ThreadHandle, ACCESS_MASK DesiredAccess, POB
 NTSTATUS HookedNtAdjustPrivToken(HANDLE TokenHandle, BOOLEAN DisableAllPrivileges,
                                  PVOID NewState, ULONG BufferLength,
                                  PVOID PreviousState, PULONG ReturnLength) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtAdjustPrivilegesToken_t)g_OrigAddr_NtAdjustPrivToken)(
         TokenHandle, DisableAllPrivileges, NewState, BufferLength, PreviousState, ReturnLength);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)TokenHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)DisableAllPrivileges;
-    logBuf->Entries[index].Param3 = (ULONG64)NewState;
-    logBuf->Entries[index].Param4 = (ULONG64)BufferLength;
-    if (ReturnLength) { __try { logBuf->Entries[index].Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
-    LOG_EVENT_END(g_SSN_NtAdjustPrivToken)
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)TokenHandle;
+    entry->Param2 = (ULONG64)DisableAllPrivileges;
+    entry->Param3 = (ULONG64)NewState;
+    entry->Param4 = (ULONG64)BufferLength;
+    if (ReturnLength) { __try { entry->Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
+    LOG_EVENT_END(g_SSN_NtAdjustPrivToken, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtImpersonateAnonymousToken(HANDLE ThreadHandle)
 NTSTATUS HookedNtImpersonateAnonToken(HANDLE ThreadHandle) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtImpersonateAnonymousToken_t)g_OrigAddr_NtImpersonateAnonToken)(ThreadHandle);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ThreadHandle;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ThreadHandle;
     STAMP_THREAD_TARGET(ThreadHandle)
-    LOG_EVENT_END(g_SSN_NtImpersonateAnonToken)
+    LOG_EVENT_END(g_SSN_NtImpersonateAnonToken, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2272,36 +2422,40 @@ NTSTATUS HookedNtImpersonateAnonToken(HANDLE ThreadHandle) {
 NTSTATUS HookedNtFilterToken(HANDLE ExistingTokenHandle, ULONG Flags,
                              PVOID SidsToDisable, PVOID PrivilegesToDelete,
                              PVOID RestrictedSids, PHANDLE NewTokenHandle) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtFilterToken_t)g_OrigAddr_NtFilterToken)(
         ExistingTokenHandle, Flags, SidsToDisable, PrivilegesToDelete, RestrictedSids, NewTokenHandle);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ExistingTokenHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)Flags;
-    logBuf->Entries[index].Param3 = (ULONG64)SidsToDisable;
-    logBuf->Entries[index].Param4 = (ULONG64)PrivilegesToDelete;
-    logBuf->Entries[index].Param5 = (ULONG64)RestrictedSids;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ExistingTokenHandle;
+    entry->Param2 = (ULONG64)Flags;
+    entry->Param3 = (ULONG64)SidsToDisable;
+    entry->Param4 = (ULONG64)PrivilegesToDelete;
+    entry->Param5 = (ULONG64)RestrictedSids;
     if (NT_SUCCESS(status) && NewTokenHandle) {
         __try {
             HANDLE outH = *NewTokenHandle;
-            logBuf->Entries[index].Param6 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TokenHandle = (ULONG64)outH;
+            entry->Param6 = (ULONG64)outH;
+            entry->Returns.TokenHandle = (ULONG64)outH;
         } __except(1){}
     }
-    LOG_EVENT_END(g_SSN_NtFilterToken)
+    LOG_EVENT_END(g_SSN_NtFilterToken, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtSetInformationToken(HANDLE, TOKEN_INFORMATION_CLASS, PVOID, ULONG)
 NTSTATUS HookedNtSetInfoToken(HANDLE TokenHandle, ULONG TokenInformationClass,
                               PVOID TokenInformation, ULONG TokenInformationLength) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtSetInformationToken_t)g_OrigAddr_NtSetInfoToken)(
         TokenHandle, TokenInformationClass, TokenInformation, TokenInformationLength);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)TokenHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)TokenInformationClass;
-    logBuf->Entries[index].Param3 = (ULONG64)TokenInformation;
-    logBuf->Entries[index].Param4 = (ULONG64)TokenInformationLength;
-    LOG_EVENT_END(g_SSN_NtSetInfoToken)
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)TokenHandle;
+    entry->Param2 = (ULONG64)TokenInformationClass;
+    entry->Param3 = (ULONG64)TokenInformation;
+    entry->Param4 = (ULONG64)TokenInformationLength;
+    LOG_EVENT_END(g_SSN_NtSetInfoToken, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2315,21 +2469,23 @@ NTSTATUS HookedNtAlpcConnect(PHANDLE PortHandle, PUNICODE_STRING PortName,
                              ULONG Flags, PVOID RequiredServerSid, PVOID ConnectionMessage,
                              PSIZE_T BufferLength, PVOID OutMessageAttributes,
                              PVOID InMessageAttributes, PLARGE_INTEGER Timeout) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtAlpcConnectPort_t)g_OrigAddr_NtAlpcConnect)(
         PortHandle, PortName, ObjectAttributes, PortAttributes, Flags,
         RequiredServerSid, ConnectionMessage, BufferLength, OutMessageAttributes,
         InMessageAttributes, Timeout);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param2 = (ULONG64)Flags;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param2 = (ULONG64)Flags;
     if (NT_SUCCESS(status) && PortHandle) {
         __try {
             HANDLE outH = *PortHandle;
-            logBuf->Entries[index].Param1 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param1 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
         } __except(1){}
     }
-    if (PortName) CopyStringSafe(logBuf->Entries[index].DataPayload, PortName);
-    LOG_EVENT_END(g_SSN_NtAlpcConnect)
+    if (PortName) CopyStringSafe(entry->DataPayload, PortName);
+    LOG_EVENT_END(g_SSN_NtAlpcConnect, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2338,19 +2494,21 @@ NTSTATUS HookedNtSecureConnect(PHANDLE PortHandle, PUNICODE_STRING PortName,
                                PVOID SecurityQos, PVOID ClientView, PVOID ServerSid,
                                PVOID ServerView, PULONG MaxMessageLength,
                                PVOID ConnectionInformation, PULONG ConnectionInformationLength) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtSecureConnectPort_t)g_OrigAddr_NtSecureConnect)(
         PortHandle, PortName, SecurityQos, ClientView, ServerSid, ServerView,
         MaxMessageLength, ConnectionInformation, ConnectionInformationLength);
-    LOG_EVENT_START
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
     if (NT_SUCCESS(status) && PortHandle) {
         __try {
             HANDLE outH = *PortHandle;
-            logBuf->Entries[index].Param1 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param1 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
         } __except(1){}
     }
-    if (PortName) CopyStringSafe(logBuf->Entries[index].DataPayload, PortName);
-    LOG_EVENT_END(g_SSN_NtSecureConnect)
+    if (PortName) CopyStringSafe(entry->DataPayload, PortName);
+    LOG_EVENT_END(g_SSN_NtSecureConnect, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2360,14 +2518,22 @@ NTSTATUS HookedNtAlpcSendRecv(HANDLE PortHandle, ULONG Flags, PVOID SendMessage,
                               PVOID SendMessageAttributes, PVOID ReceiveMessage,
                               PSIZE_T ReceiveBufferLength, PVOID ReceiveMessageAttributes,
                               PLARGE_INTEGER Timeout) {
+    InterlockedIncrement(&g_ActiveHookCalls);
+    InterlockedIncrement(&g_ActiveBlockingCalls);
     NTSTATUS status = ((NtAlpcSendWaitReceivePort_t)g_OrigAddr_NtAlpcSendRecv)(
         PortHandle, Flags, SendMessage, SendMessageAttributes, ReceiveMessage,
         ReceiveBufferLength, ReceiveMessageAttributes, Timeout);
-    if (!IsTrackedPid((ULONG)(ULONG_PTR)PsGetCurrentProcessId())) return status;
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)PortHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)Flags;
-    LOG_EVENT_END(g_SSN_NtAlpcSendRecv)
+    if (!IsTrackedPid((ULONG)(ULONG_PTR)PsGetCurrentProcessId())) {
+        InterlockedDecrement(&g_ActiveBlockingCalls);
+        InterlockedDecrement(&g_ActiveHookCalls);
+        return status;
+    }
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)PortHandle;
+    entry->Param2 = (ULONG64)Flags;
+    LOG_EVENT_END(g_SSN_NtAlpcSendRecv, FALSE)
+    InterlockedDecrement(&g_ActiveBlockingCalls);
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2382,26 +2548,28 @@ NTSTATUS HookedNtCreateNamedPipe(PHANDLE FileHandle, ULONG DesiredAccess,
                                  ULONG ReadMode, ULONG CompletionMode,
                                  ULONG MaximumInstances, ULONG InboundQuota,
                                  ULONG OutboundQuota, PLARGE_INTEGER DefaultTimeout) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtCreateNamedPipeFile_t)g_OrigAddr_NtCreateNamedPipe)(
         FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock,
         ShareAccess, CreateDisposition, CreateOptions, NamedPipeType,
         ReadMode, CompletionMode, MaximumInstances, InboundQuota, OutboundQuota, DefaultTimeout);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
-    logBuf->Entries[index].Param3 = (ULONG64)ShareAccess;
-    logBuf->Entries[index].Param4 = (ULONG64)CreateDisposition;
-    logBuf->Entries[index].Param5 = (ULONG64)CreateOptions;
-    logBuf->Entries[index].Param6 = (ULONG64)NamedPipeType;
-    logBuf->Entries[index].Param7 = (ULONG64)MaximumInstances;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param2 = (ULONG64)DesiredAccess;
+    entry->Param3 = (ULONG64)ShareAccess;
+    entry->Param4 = (ULONG64)CreateDisposition;
+    entry->Param5 = (ULONG64)CreateOptions;
+    entry->Param6 = (ULONG64)NamedPipeType;
+    entry->Param7 = (ULONG64)MaximumInstances;
     if (NT_SUCCESS(status) && FileHandle) {
         __try {
             HANDLE outH = *FileHandle;
-            logBuf->Entries[index].Param1 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param1 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
         } __except(1){}
     }
-    if (ObjectAttributes) CopyStringSafe(logBuf->Entries[index].DataPayload, ObjectAttributes->ObjectName);
-    LOG_EVENT_END(g_SSN_NtCreateNamedPipe)
+    CopyObjectAttributesNameSafe(entry->DataPayload, ObjectAttributes);
+    LOG_EVENT_END(g_SSN_NtCreateNamedPipe, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2409,21 +2577,23 @@ NTSTATUS HookedNtCreateNamedPipe(PHANDLE FileHandle, ULONG DesiredAccess,
 NTSTATUS HookedNtCreateWaitPort(PHANDLE PortHandle, POBJECT_ATTRIBUTES ObjectAttributes,
                                 ULONG MaxConnectionInfoLength, ULONG MaxMessageLength,
                                 ULONG MaxPoolUsage) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtCreateWaitablePort_t)g_OrigAddr_NtCreateWaitPort)(
         PortHandle, ObjectAttributes, MaxConnectionInfoLength, MaxMessageLength, MaxPoolUsage);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param2 = (ULONG64)MaxConnectionInfoLength;
-    logBuf->Entries[index].Param3 = (ULONG64)MaxMessageLength;
-    logBuf->Entries[index].Param4 = (ULONG64)MaxPoolUsage;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param2 = (ULONG64)MaxConnectionInfoLength;
+    entry->Param3 = (ULONG64)MaxMessageLength;
+    entry->Param4 = (ULONG64)MaxPoolUsage;
     if (NT_SUCCESS(status) && PortHandle) {
         __try {
             HANDLE outH = *PortHandle;
-            logBuf->Entries[index].Param1 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param1 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
         } __except(1){}
     }
-    if (ObjectAttributes) CopyStringSafe(logBuf->Entries[index].DataPayload, ObjectAttributes->ObjectName);
-    LOG_EVENT_END(g_SSN_NtCreateWaitPort)
+    CopyObjectAttributesNameSafe(entry->DataPayload, ObjectAttributes);
+    LOG_EVENT_END(g_SSN_NtCreateWaitPort, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2431,12 +2601,20 @@ NTSTATUS HookedNtCreateWaitPort(PHANDLE PortHandle, POBJECT_ATTRIBUTES ObjectAtt
 // Server-side LPC receive — also high volume; tracked-PID gate.
 NTSTATUS HookedNtReplyWaitRecvPort(HANDLE PortHandle, PVOID *PortContext,
                                    PVOID ReplyMessage, PVOID ReceiveMessage) {
+    InterlockedIncrement(&g_ActiveHookCalls);
+    InterlockedIncrement(&g_ActiveBlockingCalls);
     NTSTATUS status = ((NtReplyWaitReceivePort_t)g_OrigAddr_NtReplyWaitRecvPort)(
         PortHandle, PortContext, ReplyMessage, ReceiveMessage);
-    if (!IsTrackedPid((ULONG)(ULONG_PTR)PsGetCurrentProcessId())) return status;
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)PortHandle;
-    LOG_EVENT_END(g_SSN_NtReplyWaitRecvPort)
+    if (!IsTrackedPid((ULONG)(ULONG_PTR)PsGetCurrentProcessId())) {
+        InterlockedDecrement(&g_ActiveBlockingCalls);
+        InterlockedDecrement(&g_ActiveHookCalls);
+        return status;
+    }
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)PortHandle;
+    LOG_EVENT_END(g_SSN_NtReplyWaitRecvPort, FALSE)
+    InterlockedDecrement(&g_ActiveBlockingCalls);
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2448,28 +2626,32 @@ NTSTATUS HookedNtReplyWaitRecvPort(HANDLE PortHandle, PVOID *PortContext,
 // Class 26 = SystemLoadGdiDriverInformation (classic ring-0 entry primitive).
 NTSTATUS HookedNtSetSysInfo(ULONG SystemInformationClass, PVOID SystemInformation,
                             ULONG SystemInformationLength) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtSetSystemInformation_t)g_OrigAddr_NtSetSysInfo)(
         SystemInformationClass, SystemInformation, SystemInformationLength);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)SystemInformationClass;
-    logBuf->Entries[index].Param2 = (ULONG64)SystemInformation;
-    logBuf->Entries[index].Param3 = (ULONG64)SystemInformationLength;
-    logBuf->Entries[index].Returns.SystemInformationClass = (ULONG64)SystemInformationClass;
-    LOG_EVENT_END(g_SSN_NtSetSysInfo)
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)SystemInformationClass;
+    entry->Param2 = (ULONG64)SystemInformation;
+    entry->Param3 = (ULONG64)SystemInformationLength;
+    entry->Returns.SystemInformationClass = (ULONG64)SystemInformationClass;
+    LOG_EVENT_END(g_SSN_NtSetSysInfo, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtSystemDebugControl(ULONG Command, PVOID, ULONG, PVOID, ULONG, PULONG)
 NTSTATUS HookedNtSysDebugCtl(ULONG Command, PVOID InputBuffer, ULONG InputBufferLength,
                              PVOID OutputBuffer, ULONG OutputBufferLength, PULONG ReturnLength) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtSystemDebugControl_t)g_OrigAddr_NtSysDebugCtl)(
         Command, InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength, ReturnLength);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)Command;
-    logBuf->Entries[index].Param2 = (ULONG64)InputBufferLength;
-    logBuf->Entries[index].Param3 = (ULONG64)OutputBufferLength;
-    if (ReturnLength) { __try { logBuf->Entries[index].Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
-    LOG_EVENT_END(g_SSN_NtSysDebugCtl)
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)Command;
+    entry->Param2 = (ULONG64)InputBufferLength;
+    entry->Param3 = (ULONG64)OutputBufferLength;
+    if (ReturnLength) { __try { entry->Returns.ReturnLength = (ULONG64)*ReturnLength; } __except(1){} }
+    LOG_EVENT_END(g_SSN_NtSysDebugCtl, TRUE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2477,35 +2659,38 @@ NTSTATUS HookedNtSysDebugCtl(ULONG Command, PVOID InputBuffer, ULONG InputBuffer
 NTSTATUS HookedNtRaiseHardErr(NTSTATUS ErrorStatus, ULONG NumberOfParameters,
                               ULONG UnicodeStringParameterMask, PULONG_PTR Parameters,
                               ULONG ValidResponseOptions, PULONG Response) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtRaiseHardError_t)g_OrigAddr_NtRaiseHardErr)(
         ErrorStatus, NumberOfParameters, UnicodeStringParameterMask, Parameters,
         ValidResponseOptions, Response);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)ErrorStatus;
-    logBuf->Entries[index].Param2 = (ULONG64)NumberOfParameters;
-    logBuf->Entries[index].Param3 = (ULONG64)UnicodeStringParameterMask;
-    logBuf->Entries[index].Param4 = (ULONG64)ValidResponseOptions;
-    if (Response) { __try { logBuf->Entries[index].Param5 = (ULONG64)*Response; } __except(1){} }
-    LOG_EVENT_END(g_SSN_NtRaiseHardErr)
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)ErrorStatus;
+    entry->Param2 = (ULONG64)NumberOfParameters;
+    entry->Param3 = (ULONG64)UnicodeStringParameterMask;
+    entry->Param4 = (ULONG64)ValidResponseOptions;
+    if (Response) { __try { entry->Param5 = (ULONG64)*Response; } __except(1){} }
+    LOG_EVENT_END(g_SSN_NtRaiseHardErr, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtCreateSymbolicLinkObject(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, PUNICODE_STRING LinkTarget)
 NTSTATUS HookedNtCreateSymLink(PHANDLE LinkHandle, ACCESS_MASK DesiredAccess,
                                POBJECT_ATTRIBUTES ObjectAttributes, PUNICODE_STRING LinkTarget) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtCreateSymbolicLinkObject_t)g_OrigAddr_NtCreateSymLink)(
         LinkHandle, DesiredAccess, ObjectAttributes, LinkTarget);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param2 = (ULONG64)DesiredAccess;
     if (NT_SUCCESS(status) && LinkHandle) {
         __try {
             HANDLE outH = *LinkHandle;
-            logBuf->Entries[index].Param1 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param1 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
         } __except(1){}
     }
     // ObjectName -> DataPayload; LinkTarget -> WrittenData
-    if (ObjectAttributes) CopyStringSafe(logBuf->Entries[index].DataPayload, ObjectAttributes->ObjectName);
+    CopyObjectAttributesNameSafe(entry->DataPayload, ObjectAttributes);
     if (LinkTarget && LinkTarget->Buffer) {
         __try {
             ULONG wchars = LinkTarget->Length / sizeof(WCHAR);
@@ -2513,24 +2698,27 @@ NTSTATUS HookedNtCreateSymLink(PHANDLE LinkHandle, ACCESS_MASK DesiredAccess,
             if (wchars > cap) wchars = cap;
             for (ULONG i = 0; i < wchars; i++) {
                 WCHAR w = LinkTarget->Buffer[i];
-                logBuf->Entries[index].WrittenData[i] = (w < 0x20 || w >= 0x7F) ? '.' : (UCHAR)w;
+                entry->WrittenData[i] = (w < 0x20 || w >= 0x7F) ? '.' : (UCHAR)w;
             }
-            logBuf->Entries[index].WrittenData[wchars] = 0;
-            logBuf->Entries[index].WrittenDataLen = (USHORT)(wchars + 1);
+            entry->WrittenData[wchars] = 0;
+            entry->WrittenDataLen = (USHORT)(wchars + 1);
         } __except(EXCEPTION_EXECUTE_HANDLER) {}
     }
-    LOG_EVENT_END(g_SSN_NtCreateSymLink)
+    LOG_EVENT_END(g_SSN_NtCreateSymLink, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
 // NTSTATUS NtAssignProcessToJobObject(HANDLE JobHandle, HANDLE ProcessHandle)
 NTSTATUS HookedNtAssignJob(HANDLE JobHandle, HANDLE ProcessHandle) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtAssignProcessToJobObject_t)g_OrigAddr_NtAssignJob)(JobHandle, ProcessHandle);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param1 = (ULONG64)JobHandle;
-    logBuf->Entries[index].Param2 = (ULONG64)ProcessHandle;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param1 = (ULONG64)JobHandle;
+    entry->Param2 = (ULONG64)ProcessHandle;
     STAMP_PROC_TARGET(ProcessHandle)
-    LOG_EVENT_END(g_SSN_NtAssignJob)
+    LOG_EVENT_END(g_SSN_NtAssignJob, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2542,25 +2730,27 @@ NTSTATUS HookedNtCreateTxn(PHANDLE TransactionHandle, ACCESS_MASK DesiredAccess,
                            HANDLE TmHandle, ULONG CreateOptions, ULONG IsolationLevel,
                            ULONG IsolationFlags, PLARGE_INTEGER Timeout,
                            PUNICODE_STRING Description) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     NTSTATUS status = ((NtCreateTransaction_t)g_OrigAddr_NtCreateTxn)(
         TransactionHandle, DesiredAccess, ObjectAttributes, Uow, TmHandle,
         CreateOptions, IsolationLevel, IsolationFlags, Timeout, Description);
-    LOG_EVENT_START
-    logBuf->Entries[index].Param2 = (ULONG64)DesiredAccess;
-    logBuf->Entries[index].Param3 = (ULONG64)TmHandle;
-    logBuf->Entries[index].Param4 = (ULONG64)CreateOptions;
-    logBuf->Entries[index].Param5 = (ULONG64)IsolationLevel;
-    logBuf->Entries[index].Param6 = (ULONG64)IsolationFlags;
+    LOG_EVENT_START_EX(NANGA_CAT_KERNEL, FALSE)
+    entry->Param2 = (ULONG64)DesiredAccess;
+    entry->Param3 = (ULONG64)TmHandle;
+    entry->Param4 = (ULONG64)CreateOptions;
+    entry->Param5 = (ULONG64)IsolationLevel;
+    entry->Param6 = (ULONG64)IsolationFlags;
     if (NT_SUCCESS(status) && TransactionHandle) {
         __try {
             HANDLE outH = *TransactionHandle;
-            logBuf->Entries[index].Param1 = (ULONG64)outH;
-            logBuf->Entries[index].Returns.TargetHandle = (ULONG64)outH;
+            entry->Param1 = (ULONG64)outH;
+            entry->Returns.TargetHandle = (ULONG64)outH;
         } __except(1){}
     }
-    if (Description) CopyStringSafe(logBuf->Entries[index].DataPayload, Description);
-    else if (ObjectAttributes) CopyStringSafe(logBuf->Entries[index].DataPayload, ObjectAttributes->ObjectName);
-    LOG_EVENT_END(g_SSN_NtCreateTxn)
+    if (Description) CopyStringSafe(entry->DataPayload, Description);
+    else CopyObjectAttributesNameSafe(entry->DataPayload, ObjectAttributes);
+    LOG_EVENT_END(g_SSN_NtCreateTxn, FALSE)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return status;
 }
 
@@ -2692,15 +2882,16 @@ static BOOLEAN ResolveWin32kSSNs(PSYSTEM_SERVICE_TABLE win32kSSDT) {
         // Walk PEB to find win32u.dll (same offset-based pattern as ResolveNtdllRange)
         PVOID peb = PsGetProcessPeb(guiProcess);
         if (!peb) goto win32k_detach;
-        PVOID ldr = *(PVOID*)((PUCHAR)peb + PEB_LDR_OFFSET);
+        PVOID ldr = *(PVOID*)((PUCHAR)peb + g_OffPebLdr);
         if (!ldr) goto win32k_detach;
-        PLIST_ENTRY head = (PLIST_ENTRY)((PUCHAR)ldr + LDR_INMEMORDER_OFFSET);
+        PLIST_ENTRY head = (PLIST_ENTRY)((PUCHAR)ldr + g_OffLdrInMemOrder);
         PLIST_ENTRY curr = head->Flink;
         PVOID win32uBase = NULL;
-        while (curr != head) {
-            PUCHAR mod = (PUCHAR)curr - LDR_INMEMORDER_FIELD_OFFSET;
-            PVOID dllBase = *(PVOID*)(mod + LDR_MOD_DLLBASE_OFFSET);
-            UNICODE_STRING baseName = *(PUNICODE_STRING)(mod + LDR_MOD_BASEDLLNAME_OFFSET);
+        ULONG safety = 0;
+        while (curr != head && safety++ < 512) {
+            PUCHAR mod = (PUCHAR)curr - g_OffLdrInMemField;
+            PVOID dllBase = *(PVOID*)(mod + g_OffLdrDllBase);
+            UNICODE_STRING baseName = *(PUNICODE_STRING)(mod + g_OffLdrBaseName);
             if (baseName.Buffer && baseName.Length > 0) {
                 UNICODE_STRING target;
                 RtlInitUnicodeString(&target, L"win32u.dll");
@@ -2749,10 +2940,7 @@ static NTSTATUS InstallWin32kSSDTHook(ULONG SSN, PVOID HookRoutine, PLONG OutOri
 static VOID RemoveWin32kSSDTHook(ULONG SSN, LONG OriginalEntry, PVOID CodeCaveAddress) {
     UNREFERENCED_PARAMETER(CodeCaveAddress);
     if (!g_Win32kSSDT || OriginalEntry == 0) return;
-    KIRQL irql = DisableWP();
-    InterlockedExchange(&g_Win32kSSDT->ServiceTableBase[SSN], OriginalEntry);
-    EnableWP(irql);
-    // See RemoveSSDTHook: never scribble the cave at unload.  Same 0xCE risk.
+    SafeWriteKernelMemory(&g_Win32kSSDT->ServiceTableBase[SSN], &OriginalEntry, sizeof(LONG));
 }
 
 // Forward declarations for Win32k hook functions (defined after InstallWin32kHooks)
@@ -2777,169 +2965,188 @@ static VOID InstallWin32kHooks() {
 // --- Win32k Hook Implementations ---
 
 LONG_PTR HookedNtUserSetWindowLongPtr(HWND hWnd, int nIndex, LONG_PTR dwNewLong) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     LONG_PTR result = ((NtUserSetWindowLongPtr_t)g_OrigAddr_NtUserSetWindowLongPtr)(hWnd, nIndex, dwNewLong);
-    if (!g_RingBuffer || !((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) return result;
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-    __try {
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1;
-        index &= (RING_BUFFER_SIZE - 1);
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY));
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp);
-        logBuf->Entries[index].ProcessId = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
-        logBuf->Entries[index].ThreadId = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
-        ResolvePidInfo(logBuf->Entries[index].ProcessId, &logBuf->Entries[index].ParentProcessId, logBuf->Entries[index].ImageName);
-        logBuf->Entries[index].Param1 = (ULONG64)hWnd;
-        logBuf->Entries[index].Param2 = (ULONG64)(LONG64)nIndex;
-        logBuf->Entries[index].Param3 = (ULONG64)dwNewLong;
-        // If setting a window procedure (GWLP_WNDPROC = -4), capture code at newLong
-        if ((nIndex == (-4)) && dwNewLong) {
-            __try {
-                RtlCopyMemory(logBuf->Entries[index].WrittenData, (PVOID)dwNewLong, MAX_WRITTEN_DATA);
-                logBuf->Entries[index].WrittenDataLen = MAX_WRITTEN_DATA;
-            } __except(EXCEPTION_EXECUTE_HANDLER) {}
-        }
-        logBuf->Entries[index].Returns.ResultStatus = 0;
-        { ULONG ssn = 0xA01; if (IsDirectSyscall()) ssn |= SSN_FLAG_DIRECT_SYSCALL; MemoryBarrier(); logBuf->Entries[index].SSN = ssn; }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    ULONG _ssn = 0xA01;
+    LOG_CB_START(NANGA_CAT_WIN32K)
+    entry->Param1 = (ULONG64)hWnd;
+    entry->Param2 = (ULONG64)(LONG64)nIndex;
+    entry->Param3 = (ULONG64)dwNewLong;
+    if ((nIndex == (-4)) && dwNewLong) {
+        if (SafeCopyFromUser(entry->WrittenData, (PVOID)dwNewLong, MAX_WRITTEN_DATA))
+            entry->WrittenDataLen = MAX_WRITTEN_DATA;
+    }
+    if (IsDirectSyscall()) _ssn |= SSN_FLAG_DIRECT_SYSCALL;
+    LOG_CB_END(_ssn)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return result;
 }
 
 BOOL HookedNtUserSetProp(HWND hWnd, ATOM atomOrName, HANDLE hData) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     BOOL result = ((NtUserSetProp_t)g_OrigAddr_NtUserSetProp)(hWnd, atomOrName, hData);
-    if (!g_RingBuffer || !((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) return result;
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-    __try {
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1;
-        index &= (RING_BUFFER_SIZE - 1);
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY));
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp);
-        logBuf->Entries[index].ProcessId = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
-        logBuf->Entries[index].ThreadId = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
-        ResolvePidInfo(logBuf->Entries[index].ProcessId, &logBuf->Entries[index].ParentProcessId, logBuf->Entries[index].ImageName);
-        logBuf->Entries[index].Param1 = (ULONG64)hWnd;
-        logBuf->Entries[index].Param2 = (ULONG64)atomOrName;
-        logBuf->Entries[index].Param3 = (ULONG64)hData;
-        // If hData looks like a code pointer, capture first bytes for injection detection
-        if (hData && (ULONG64)hData > 0x10000) {
-            __try {
-                RtlCopyMemory(logBuf->Entries[index].WrittenData, (PVOID)hData, MAX_WRITTEN_DATA);
-                logBuf->Entries[index].WrittenDataLen = MAX_WRITTEN_DATA;
-            } __except(EXCEPTION_EXECUTE_HANDLER) {}
-        }
-        logBuf->Entries[index].Returns.ResultStatus = 0;
-        { ULONG ssn = 0xA02; if (IsDirectSyscall()) ssn |= SSN_FLAG_DIRECT_SYSCALL; MemoryBarrier(); logBuf->Entries[index].SSN = ssn; }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    ULONG _ssn = 0xA02;
+    LOG_CB_START(NANGA_CAT_WIN32K)
+    entry->Param1 = (ULONG64)hWnd;
+    entry->Param2 = (ULONG64)atomOrName;
+    entry->Param3 = (ULONG64)hData;
+    if (hData && (ULONG64)hData > 0x10000) {
+        if (SafeCopyFromUser(entry->WrittenData, (PVOID)hData, MAX_WRITTEN_DATA))
+            entry->WrittenDataLen = MAX_WRITTEN_DATA;
+    }
+    if (IsDirectSyscall()) _ssn |= SSN_FLAG_DIRECT_SYSCALL;
+    LOG_CB_END(_ssn)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return result;
 }
 
 LRESULT HookedNtUserSendMessage(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     LRESULT result = ((NtUserSendMessage_t)g_OrigAddr_NtUserSendMessage)(hWnd, Msg, wParam, lParam);
-    if (!g_RingBuffer || !((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) return result;
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-    __try {
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1;
-        index &= (RING_BUFFER_SIZE - 1);
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY));
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp);
-        logBuf->Entries[index].ProcessId = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
-        logBuf->Entries[index].ThreadId = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
-        ResolvePidInfo(logBuf->Entries[index].ProcessId, &logBuf->Entries[index].ParentProcessId, logBuf->Entries[index].ImageName);
-        logBuf->Entries[index].Param1 = (ULONG64)hWnd;
-        logBuf->Entries[index].Param2 = (ULONG64)Msg;
-        logBuf->Entries[index].Param3 = (ULONG64)wParam;
-        logBuf->Entries[index].Param4 = (ULONG64)lParam;
-        // For WM_TIMER (0x0113), lParam is TIMERPROC — capture code
-        if (Msg == 0x0113 && lParam) {
-            __try {
-                RtlCopyMemory(logBuf->Entries[index].WrittenData, (PVOID)lParam, MAX_WRITTEN_DATA);
-                logBuf->Entries[index].WrittenDataLen = MAX_WRITTEN_DATA;
-            } __except(EXCEPTION_EXECUTE_HANDLER) {}
-        }
-        logBuf->Entries[index].Returns.ResultStatus = 0;
-        { ULONG ssn = 0xA03; if (IsDirectSyscall()) ssn |= SSN_FLAG_DIRECT_SYSCALL; MemoryBarrier(); logBuf->Entries[index].SSN = ssn; }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    ULONG _ssn = 0xA03;
+    LOG_CB_START(NANGA_CAT_WIN32K)
+    entry->Param1 = (ULONG64)hWnd;
+    entry->Param2 = (ULONG64)Msg;
+    entry->Param3 = (ULONG64)wParam;
+    entry->Param4 = (ULONG64)lParam;
+    if (Msg == 0x0113 && lParam) {
+        if (SafeCopyFromUser(entry->WrittenData, (PVOID)lParam, MAX_WRITTEN_DATA))
+            entry->WrittenDataLen = MAX_WRITTEN_DATA;
+    }
+    if (IsDirectSyscall()) _ssn |= SSN_FLAG_DIRECT_SYSCALL;
+    LOG_CB_END(_ssn)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return result;
 }
 
 BOOL HookedNtUserPostMessage(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     BOOL result = ((NtUserPostMessage_t)g_OrigAddr_NtUserPostMessage)(hWnd, Msg, wParam, lParam);
-    if (!g_RingBuffer || !((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) return result;
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-    __try {
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1;
-        index &= (RING_BUFFER_SIZE - 1);
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY));
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp);
-        logBuf->Entries[index].ProcessId = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
-        logBuf->Entries[index].ThreadId = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
-        ResolvePidInfo(logBuf->Entries[index].ProcessId, &logBuf->Entries[index].ParentProcessId, logBuf->Entries[index].ImageName);
-        logBuf->Entries[index].Param1 = (ULONG64)hWnd;
-        logBuf->Entries[index].Param2 = (ULONG64)Msg;
-        logBuf->Entries[index].Param3 = (ULONG64)wParam;
-        logBuf->Entries[index].Param4 = (ULONG64)lParam;
-        logBuf->Entries[index].Returns.ResultStatus = 0;
-        { ULONG ssn = 0xA04; if (IsDirectSyscall()) ssn |= SSN_FLAG_DIRECT_SYSCALL; MemoryBarrier(); logBuf->Entries[index].SSN = ssn; }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    ULONG _ssn = 0xA04;
+    LOG_CB_START(NANGA_CAT_WIN32K)
+    entry->Param1 = (ULONG64)hWnd;
+    entry->Param2 = (ULONG64)Msg;
+    entry->Param3 = (ULONG64)wParam;
+    entry->Param4 = (ULONG64)lParam;
+    if (IsDirectSyscall()) _ssn |= SSN_FLAG_DIRECT_SYSCALL;
+    LOG_CB_END(_ssn)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return result;
 }
 
 LRESULT HookedNtUserMessageCall(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, ULONG_PTR xParam, ULONG_PTR xpParam) {
+    InterlockedIncrement(&g_ActiveHookCalls);
     LRESULT result = ((NtUserMessageCall_t)g_OrigAddr_NtUserMessageCall)(hWnd, Msg, wParam, lParam, xParam, xpParam);
-    if (!g_RingBuffer || !((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) return result;
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-    __try {
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1;
-        index &= (RING_BUFFER_SIZE - 1);
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY));
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp);
-        logBuf->Entries[index].ProcessId = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
-        logBuf->Entries[index].ThreadId = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
-        ResolvePidInfo(logBuf->Entries[index].ProcessId, &logBuf->Entries[index].ParentProcessId, logBuf->Entries[index].ImageName);
-        logBuf->Entries[index].Param1 = (ULONG64)hWnd;
-        logBuf->Entries[index].Param2 = (ULONG64)Msg;
-        logBuf->Entries[index].Param3 = (ULONG64)wParam;
-        logBuf->Entries[index].Param4 = (ULONG64)lParam;
-        logBuf->Entries[index].Param5 = (ULONG64)xParam;
-        logBuf->Entries[index].Param6 = (ULONG64)xpParam;
-        logBuf->Entries[index].Returns.ResultStatus = 0;
-        { ULONG ssn = 0xA05; if (IsDirectSyscall()) ssn |= SSN_FLAG_DIRECT_SYSCALL; MemoryBarrier(); logBuf->Entries[index].SSN = ssn; }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {}
+    ULONG _ssn = 0xA05;
+    LOG_CB_START(NANGA_CAT_WIN32K)
+    entry->Param1 = (ULONG64)hWnd;
+    entry->Param2 = (ULONG64)Msg;
+    entry->Param3 = (ULONG64)wParam;
+    entry->Param4 = (ULONG64)lParam;
+    entry->Param5 = (ULONG64)xParam;
+    entry->Param6 = (ULONG64)xpParam;
+    if (IsDirectSyscall()) _ssn |= SSN_FLAG_DIRECT_SYSCALL;
+    LOG_CB_END(_ssn)
+    InterlockedDecrement(&g_ActiveHookCalls);
     return result;
 }
 
-// Win32k deferred retry thread (similar to WfpRetryThread)
 static VOID Win32kRetryThread(PVOID Context) {
     UNREFERENCED_PARAMETER(Context);
     for (int retry = 0; retry < WIN32K_MAX_RETRIES && !g_DriverUnloading && !g_Win32kInitialized; retry++) {
         LARGE_INTEGER delay;
         delay.QuadPart = -((LONGLONG)WIN32K_RETRY_INTERVAL_MS * 10000LL);
-        KeDelayExecutionThread(KernelMode, FALSE, &delay);
-        if (g_DriverUnloading) break;
-        if (!g_Win32kSSDT) {
-            g_Win32kSSDT = LocateWin32kSSDT();
-        }
+        NTSTATUS ws = KeWaitForSingleObject(&g_UnloadEvent, Executive, KernelMode, FALSE, &delay);
+        if (ws == STATUS_SUCCESS || g_DriverUnloading) break;
+        if (!g_Win32kSSDT) g_Win32kSSDT = LocateWin32kSSDT();
         if (g_Win32kSSDT && ResolveWin32kSSNs(g_Win32kSSDT)) {
             InstallWin32kHooks();
             DbgPrint("[SyscallLogger] Win32k hooks installed on retry %d.\n", retry + 1);
             break;
         }
     }
-    if (!g_Win32kInitialized) DbgPrint("[SyscallLogger] Win32k hooks NOT installed after retries.\n");
+    PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 // ===================================================================
-// Initialization & Unload
+// Hardened Shared Memory (SYSTEM + Administrators DACL) + Inject Event
 // ===================================================================
-NTSTATUS CreateSharedMemory(void) {
-    OBJECT_ATTRIBUTES oa; UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\BaseNamedObjects\\SyscallLog");
-    LARGE_INTEGER size = { sizeof(SYSCALL_LOG_BUFFER) }; SECURITY_DESCRIPTOR sd;
-    RtlCreateSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION); RtlSetDaclSecurityDescriptor(&sd, TRUE, NULL, FALSE);
-    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE, NULL, &sd);
-    NTSTATUS status = ZwCreateSection(&g_hSection, SECTION_ALL_ACCESS, &oa, &size, PAGE_READWRITE, SEC_COMMIT, NULL);
+static NTSTATUS BuildAdminSystemSd(PSECURITY_DESCRIPTOR sd, PACL* outDacl) {
+    *outDacl = NULL;
+    NTSTATUS status = RtlCreateSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION);
     if (!NT_SUCCESS(status)) return status;
-    PVOID sectionObj = NULL; status = ObReferenceObjectByHandle(g_hSection, SECTION_ALL_ACCESS, NULL, KernelMode, &sectionObj, NULL);
-    if (NT_SUCCESS(status)) { SIZE_T viewSize = sizeof(SYSCALL_LOG_BUFFER); MmMapViewInSystemSpace(sectionObj, &g_RingBuffer, &viewSize); ObDereferenceObject(sectionObj); RtlZeroMemory(g_RingBuffer, sizeof(SYSCALL_LOG_BUFFER)); } 
-    else ZwClose(g_hSection);
+
+    PSID sysSid   = SeExports->SeLocalSystemSid;
+    PSID adminSid = SeExports->SeAliasAdminsSid;
+    ULONG aclSize = sizeof(ACL)
+        + sizeof(ACCESS_ALLOWED_ACE) - sizeof(ULONG) + RtlLengthSid(sysSid)
+        + sizeof(ACCESS_ALLOWED_ACE) - sizeof(ULONG) + RtlLengthSid(adminSid)
+        + 64;
+    PACL dacl = (PACL)ExAllocatePoolWithTag(PagedPool, aclSize, 'lAgN');
+    if (!dacl) return STATUS_INSUFFICIENT_RESOURCES;
+
+    status = RtlCreateAcl(dacl, aclSize, ACL_REVISION);
+    if (NT_SUCCESS(status)) status = RtlAddAccessAllowedAce(dacl, ACL_REVISION, GENERIC_ALL, sysSid);
+    if (NT_SUCCESS(status)) status = RtlAddAccessAllowedAce(dacl, ACL_REVISION, GENERIC_ALL, adminSid);
+    if (NT_SUCCESS(status)) status = RtlSetDaclSecurityDescriptor(sd, TRUE, dacl, FALSE);
+
+    if (!NT_SUCCESS(status)) {
+        ExFreePoolWithTag(dacl, 'lAgN');
+        return status;
+    }
+    *outDacl = dacl;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS CreateSharedMemory(void) {
+    SECURITY_DESCRIPTOR sd;
+    PACL dacl = NULL;
+    NTSTATUS status = BuildAdminSystemSd(&sd, &dacl);
+    if (!NT_SUCCESS(status)) return status;
+
+    OBJECT_ATTRIBUTES oa;
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\BaseNamedObjects\\SyscallLog");
+    LARGE_INTEGER size;
+    size.QuadPart = sizeof(SYSCALL_LOG_BUFFER);
+    InitializeObjectAttributes(&oa, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, &sd);
+    status = ZwCreateSection(&g_hSection, SECTION_ALL_ACCESS, &oa, &size, PAGE_READWRITE, SEC_COMMIT, NULL);
+    if (NT_SUCCESS(status)) {
+        PVOID sectionObj = NULL;
+        status = ObReferenceObjectByHandle(g_hSection, SECTION_ALL_ACCESS, NULL, KernelMode, &sectionObj, NULL);
+        if (NT_SUCCESS(status)) {
+            SIZE_T viewSize = sizeof(SYSCALL_LOG_BUFFER);
+            status = MmMapViewInSystemSpace(sectionObj, &g_RingBuffer, &viewSize);
+            ObDereferenceObject(sectionObj);
+            if (NT_SUCCESS(status) && g_RingBuffer) {
+                RtlZeroMemory(g_RingBuffer, sizeof(SYSCALL_LOG_BUFFER));
+                PSYSCALL_LOG_BUFFER lb = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+                lb->Magic        = NANGA_SHARED_MAGIC;
+                lb->Version      = NANGA_SHARED_VERSION;
+                lb->LaneCount    = RING_CPU_LANES;
+                lb->SlotsPerLane = PER_CPU_RING_SIZE;
+                lb->QpcFrequency.QuadPart = 10000000LL;
+                lb->Policy.CategoryMask = NANGA_CAT_DEFAULT;
+                lb->Policy.FilterMode   = NANGA_FILTER_CAPTURE_ALL;
+            }
+        }
+        if (!NT_SUCCESS(status)) {
+            ZwClose(g_hSection);
+            g_hSection = NULL;
+        }
+    }
+
+    if (NT_SUCCESS(status)) {
+        UNICODE_STRING evName = RTL_CONSTANT_STRING(L"\\BaseNamedObjects\\NangaInjectEvent");
+        OBJECT_ATTRIBUTES evOa;
+        InitializeObjectAttributes(&evOa, &evName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, &sd);
+        NTSTATUS evSt = ZwCreateEvent(&g_hInjectEvent, EVENT_ALL_ACCESS, &evOa, SynchronizationEvent, FALSE);
+        if (NT_SUCCESS(evSt)) {
+            ObReferenceObjectByHandle(g_hInjectEvent, EVENT_MODIFY_STATE, *ExEventObjectType,
+                                      KernelMode, (PVOID*)&g_InjectEvent, NULL);
+        }
+    }
+
+    if (dacl) ExFreePoolWithTag(dacl, 'lAgN');
     return status;
 }
 
@@ -3066,49 +3273,32 @@ static VOID NangaClassifyConnect(BOOLEAN inbound,
                                  VOID* layerData,
                                  FWPS_CLASSIFY_OUT0* classifyOut) {
     classifyOut->actionType = FWP_ACTION_PERMIT;
-    if (!g_RingBuffer) return;
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    if (!logBuf || !logBuf->CaptureEnabled) return;
+    if (!FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_PROCESS_ID)) return;
 
-    const FWP_VALUE0* fProto = &inFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_PROTOCOL].value;
+    ULONG callerPid = (ULONG)inMetaValues->processId;
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME]; BOOLEAN isWow64 = FALSE;
+    if (!NangaShouldLog(logBuf, NANGA_CAT_NETWORK_ALE, callerPid, FALSE, &ppid, img, &isWow64)) return;
 
-    ULONG callerPid = 0;
-    BOOLEAN pidAvailable = FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_PROCESS_ID);
-    if (pidAvailable) callerPid = (ULONG)inMetaValues->processId;
-
-    if (!pidAvailable) return;
-    if (!g_RingBuffer || !((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) return;
-
-    // Field indexes for ALE_AUTH_CONNECT_V4 / ALE_AUTH_RECV_ACCEPT_V4 share
-    // the same layout — fProto already read above.
+    const FWP_VALUE0* fProto      = &inFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_PROTOCOL].value;
     const FWP_VALUE0* fLocalAddr  = &inFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_LOCAL_ADDRESS].value;
     const FWP_VALUE0* fLocalPort  = &inFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_LOCAL_PORT].value;
     const FWP_VALUE0* fRemoteAddr = &inFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_REMOTE_ADDRESS].value;
     const FWP_VALUE0* fRemotePort = &inFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V4_IP_REMOTE_PORT].value;
 
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY entry = NangaClaimEntry(logBuf, callerPid, ppid, img, &seq);
+    if (!entry) return;
     __try {
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1;
-        index &= (RING_BUFFER_SIZE - 1);
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY));
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp);
-        logBuf->Entries[index].ProcessId = callerPid;
-        logBuf->Entries[index].ThreadId  = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
-        ResolvePidInfo(callerPid, &logBuf->Entries[index].ParentProcessId, logBuf->Entries[index].ImageName);
-
-        // IPv4 addresses are UINT32 in host byte order in WFP fixedValues.
-        ULONG localIp  = fLocalAddr->uint32;
-        ULONG remoteIp = fRemoteAddr->uint32;
-        logBuf->Entries[index].Param1 = (ULONG64)localIp;
-        logBuf->Entries[index].Param2 = (ULONG64)fLocalPort->uint16;
-        logBuf->Entries[index].Param3 = (ULONG64)remoteIp;
-        logBuf->Entries[index].Param4 = (ULONG64)fRemotePort->uint16;
-        logBuf->Entries[index].Param5 = (ULONG64)fProto->uint8;
-        logBuf->Entries[index].Returns.ResultStatus = 0;
-
-        MemoryBarrier();
-        logBuf->Entries[index].SSN = inbound ? 0x4E03 : 0x4E01;
-        // V4: DataPayload is free (5-tuple in Param1-5). Copy raw packet.
-        if (layerData) logBuf->Entries[index].Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, logBuf->Entries[index].DataPayload, MAX_PAYLOAD);
+        entry->Param1 = (ULONG64)fLocalAddr->uint32;
+        entry->Param2 = (ULONG64)fLocalPort->uint16;
+        entry->Param3 = (ULONG64)fRemoteAddr->uint32;
+        entry->Param4 = (ULONG64)fRemotePort->uint16;
+        entry->Param5 = (ULONG64)fProto->uint8;
+        if (layerData) entry->Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, entry->DataPayload, MAX_PAYLOAD);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    NangaCommitEntry(entry, inbound ? 0x4E03 : 0x4E01, seq);
 }
 
 static VOID NangaClassifyConnectV6(BOOLEAN inbound,
@@ -3117,48 +3307,34 @@ static VOID NangaClassifyConnectV6(BOOLEAN inbound,
                                    VOID* layerData,
                                    FWPS_CLASSIFY_OUT0* classifyOut) {
     classifyOut->actionType = FWP_ACTION_PERMIT;
-    if (!g_RingBuffer) return;
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    if (!logBuf || !logBuf->CaptureEnabled) return;
+    if (!FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_PROCESS_ID)) return;
 
-    const FWP_VALUE0* fProto = &inFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_PROTOCOL].value;
+    ULONG callerPid = (ULONG)inMetaValues->processId;
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME]; BOOLEAN isWow64 = FALSE;
+    if (!NangaShouldLog(logBuf, NANGA_CAT_NETWORK_ALE, callerPid, FALSE, &ppid, img, &isWow64)) return;
 
-    ULONG callerPid = 0;
-    BOOLEAN pidAvailable = FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_PROCESS_ID);
-    if (pidAvailable) callerPid = (ULONG)inMetaValues->processId;
-
-    if (!pidAvailable) return;
-    if (!g_RingBuffer || !((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) return;
-
+    const FWP_VALUE0* fProto      = &inFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_PROTOCOL].value;
     const FWP_VALUE0* fLocalAddr  = &inFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_LOCAL_ADDRESS].value;
     const FWP_VALUE0* fLocalPort  = &inFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_LOCAL_PORT].value;
     const FWP_VALUE0* fRemoteAddr = &inFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_REMOTE_ADDRESS].value;
     const FWP_VALUE0* fRemotePort = &inFixedValues->incomingValue[FWPS_FIELD_ALE_AUTH_CONNECT_V6_IP_REMOTE_PORT].value;
 
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY entry = NangaClaimEntry(logBuf, callerPid, ppid, img, &seq);
+    if (!entry) return;
     __try {
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1;
-        index &= (RING_BUFFER_SIZE - 1);
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY));
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp);
-        logBuf->Entries[index].ProcessId = callerPid;
-        logBuf->Entries[index].ThreadId  = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
-        ResolvePidInfo(callerPid, &logBuf->Entries[index].ParentProcessId, logBuf->Entries[index].ImageName);
-
-        // V6 addresses live in byteArray16. Stuff them into DataPayload as
-        // hex so the userland decoder can format them.
         UCHAR* lAddr = (UCHAR*)fLocalAddr->byteArray16;
         UCHAR* rAddr = (UCHAR*)fRemoteAddr->byteArray16;
-        for (ULONG i = 0; i < 16; i++) logBuf->Entries[index].DataPayload[i]      = lAddr ? lAddr[i] : 0;
-        for (ULONG i = 0; i < 16; i++) logBuf->Entries[index].DataPayload[16 + i] = rAddr ? rAddr[i] : 0;
-        logBuf->Entries[index].Param2 = (ULONG64)fLocalPort->uint16;
-        logBuf->Entries[index].Param4 = (ULONG64)fRemotePort->uint16;
-        logBuf->Entries[index].Param5 = (ULONG64)fProto->uint8;
-        logBuf->Entries[index].Returns.ResultStatus = 0;
-
-        MemoryBarrier();
-        logBuf->Entries[index].SSN = inbound ? 0x4E04 : 0x4E02;
-        // V6: DataPayload[0..31] is IPv6 addresses. Payload at offset 32.
-        if (layerData) logBuf->Entries[index].Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, logBuf->Entries[index].DataPayload + 32, MAX_PAYLOAD - 32);
+        for (ULONG i = 0; i < 16; i++) entry->DataPayload[i]      = lAddr ? lAddr[i] : 0;
+        for (ULONG i = 0; i < 16; i++) entry->DataPayload[16 + i] = rAddr ? rAddr[i] : 0;
+        entry->Param2 = (ULONG64)fLocalPort->uint16;
+        entry->Param4 = (ULONG64)fRemotePort->uint16;
+        entry->Param5 = (ULONG64)fProto->uint8;
+        if (layerData) entry->Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, entry->DataPayload + 32, MAX_PAYLOAD - 32);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    NangaCommitEntry(entry, inbound ? 0x4E04 : 0x4E02, seq);
 }
 
 VOID NTAPI NangaClassifyConnectV4Cb(
@@ -3217,43 +3393,32 @@ static VOID NangaClassifyTransportV4(BOOLEAN inbound,
                                       VOID* layerData,
                                       FWPS_CLASSIFY_OUT0* classifyOut) {
     classifyOut->actionType = FWP_ACTION_PERMIT;
-    if (!g_RingBuffer) return;
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    if (!logBuf || !logBuf->CaptureEnabled) return;
+    if (!FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_PROCESS_ID)) return;
 
-    const FWP_VALUE0* fProto = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_TRANSPORT_V4_IP_PROTOCOL].value;
+    ULONG callerPid = (ULONG)inMetaValues->processId;
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME]; BOOLEAN isWow64 = FALSE;
+    if (!NangaShouldLog(logBuf, NANGA_CAT_NETWORK_TRANSPORT, callerPid, FALSE, &ppid, img, &isWow64)) return;
 
-    ULONG callerPid = 0;
-    BOOLEAN pidAvailable = FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_PROCESS_ID);
-    if (pidAvailable) callerPid = (ULONG)inMetaValues->processId;
-
-    if (!pidAvailable) return;
-    if (!g_RingBuffer || !((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) return;
-
+    const FWP_VALUE0* fProto      = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_TRANSPORT_V4_IP_PROTOCOL].value;
     const FWP_VALUE0* fLocalAddr  = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_TRANSPORT_V4_IP_LOCAL_ADDRESS].value;
-    const FWP_VALUE0* fLocalPort = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_TRANSPORT_V4_IP_LOCAL_PORT].value;
+    const FWP_VALUE0* fLocalPort  = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_TRANSPORT_V4_IP_LOCAL_PORT].value;
     const FWP_VALUE0* fRemoteAddr = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_TRANSPORT_V4_IP_REMOTE_ADDRESS].value;
     const FWP_VALUE0* fRemotePort = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_TRANSPORT_V4_IP_REMOTE_PORT].value;
 
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY entry = NangaClaimEntry(logBuf, callerPid, ppid, img, &seq);
+    if (!entry) return;
     __try {
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1;
-        index &= (RING_BUFFER_SIZE - 1);
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY));
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp);
-        logBuf->Entries[index].ProcessId = callerPid;
-        logBuf->Entries[index].ThreadId  = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
-        ResolvePidInfo(callerPid, &logBuf->Entries[index].ParentProcessId, logBuf->Entries[index].ImageName);
-
-        logBuf->Entries[index].Param1 = (ULONG64)fLocalAddr->uint32;
-        logBuf->Entries[index].Param2 = (ULONG64)fLocalPort->uint16;
-        logBuf->Entries[index].Param3 = (ULONG64)fRemoteAddr->uint32;
-        logBuf->Entries[index].Param4 = (ULONG64)fRemotePort->uint16;
-        logBuf->Entries[index].Param5 = (ULONG64)fProto->uint8;
-        logBuf->Entries[index].Returns.ResultStatus = 0;
-
-        MemoryBarrier();
-        logBuf->Entries[index].SSN = inbound ? 0x4E07 : 0x4E05;
-        if (layerData) logBuf->Entries[index].Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, logBuf->Entries[index].DataPayload, MAX_PAYLOAD);
+        entry->Param1 = (ULONG64)fLocalAddr->uint32;
+        entry->Param2 = (ULONG64)fLocalPort->uint16;
+        entry->Param3 = (ULONG64)fRemoteAddr->uint32;
+        entry->Param4 = (ULONG64)fRemotePort->uint16;
+        entry->Param5 = (ULONG64)fProto->uint8;
+        if (layerData) entry->Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, entry->DataPayload, MAX_PAYLOAD);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    NangaCommitEntry(entry, inbound ? 0x4E07 : 0x4E05, seq);
 }
 
 static VOID NangaClassifyTransportV6(BOOLEAN inbound,
@@ -3262,88 +3427,57 @@ static VOID NangaClassifyTransportV6(BOOLEAN inbound,
                                       VOID* layerData,
                                       FWPS_CLASSIFY_OUT0* classifyOut) {
     classifyOut->actionType = FWP_ACTION_PERMIT;
-    if (!g_RingBuffer) return;
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    if (!logBuf || !logBuf->CaptureEnabled) return;
+    if (!FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_PROCESS_ID)) return;
 
-    const FWP_VALUE0* fProto = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_TRANSPORT_V6_IP_PROTOCOL].value;
+    ULONG callerPid = (ULONG)inMetaValues->processId;
+    ULONG ppid = 0; UCHAR img[MAX_IMAGE_NAME]; BOOLEAN isWow64 = FALSE;
+    if (!NangaShouldLog(logBuf, NANGA_CAT_NETWORK_TRANSPORT, callerPid, FALSE, &ppid, img, &isWow64)) return;
 
-    ULONG callerPid = 0;
-    BOOLEAN pidAvailable = FWPS_IS_METADATA_FIELD_PRESENT(inMetaValues, FWPS_METADATA_FIELD_PROCESS_ID);
-    if (pidAvailable) callerPid = (ULONG)inMetaValues->processId;
-
-    if (!pidAvailable) return;
-    if (!g_RingBuffer || !((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled) return;
-
+    const FWP_VALUE0* fProto      = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_TRANSPORT_V6_IP_PROTOCOL].value;
     const FWP_VALUE0* fLocalAddr  = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_TRANSPORT_V6_IP_LOCAL_ADDRESS].value;
     const FWP_VALUE0* fLocalPort  = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_TRANSPORT_V6_IP_LOCAL_PORT].value;
     const FWP_VALUE0* fRemoteAddr = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_TRANSPORT_V6_IP_REMOTE_ADDRESS].value;
     const FWP_VALUE0* fRemotePort = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_TRANSPORT_V6_IP_REMOTE_PORT].value;
 
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY entry = NangaClaimEntry(logBuf, callerPid, ppid, img, &seq);
+    if (!entry) return;
     __try {
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1;
-        index &= (RING_BUFFER_SIZE - 1);
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY));
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp);
-        logBuf->Entries[index].ProcessId = callerPid;
-        logBuf->Entries[index].ThreadId  = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
-        ResolvePidInfo(callerPid, &logBuf->Entries[index].ParentProcessId, logBuf->Entries[index].ImageName);
-
         UCHAR* lAddr = (UCHAR*)fLocalAddr->byteArray16;
         UCHAR* rAddr = (UCHAR*)fRemoteAddr->byteArray16;
-        for (ULONG i = 0; i < 16; i++) logBuf->Entries[index].DataPayload[i]      = lAddr ? lAddr[i] : 0;
-        for (ULONG i = 0; i < 16; i++) logBuf->Entries[index].DataPayload[16 + i] = rAddr ? rAddr[i] : 0;
-        logBuf->Entries[index].Param2 = (ULONG64)fLocalPort->uint16;
-        logBuf->Entries[index].Param4 = (ULONG64)fRemotePort->uint16;
-        logBuf->Entries[index].Param5 = (ULONG64)fProto->uint8;
-        logBuf->Entries[index].Returns.ResultStatus = 0;
-
-        MemoryBarrier();
-        logBuf->Entries[index].SSN = inbound ? 0x4E08 : 0x4E06;
-        if (layerData) logBuf->Entries[index].Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, logBuf->Entries[index].DataPayload + 32, MAX_PAYLOAD - 32);
+        for (ULONG i = 0; i < 16; i++) entry->DataPayload[i]      = lAddr ? lAddr[i] : 0;
+        for (ULONG i = 0; i < 16; i++) entry->DataPayload[16 + i] = rAddr ? rAddr[i] : 0;
+        entry->Param2 = (ULONG64)fLocalPort->uint16;
+        entry->Param4 = (ULONG64)fRemotePort->uint16;
+        entry->Param5 = (ULONG64)fProto->uint8;
+        if (layerData) entry->Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, entry->DataPayload + 32, MAX_PAYLOAD - 32);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    NangaCommitEntry(entry, inbound ? 0x4E08 : 0x4E06, seq);
 }
 
-// ===================================================================
-// IP Packet layer callouts — per-packet at the IP layer (no ports).
-//
-// Synthetic SSNs:
-//   0x4E09 - outbound IP packet IPv4
-//   0x4E0A - outbound IP packet IPv6
-//   0x4E0B - inbound  IP packet IPv4
-//   0x4E0C - inbound  IP packet IPv6
-//
-// PID is NOT available at this layer — ProcessId is set to 0 and no
-// PID filtering is applied. Only the local/remote IP addresses are
-// captured (no transport-layer ports).
-// ===================================================================
 static VOID NangaClassifyIPPktV4(BOOLEAN inbound,
                                   const FWPS_INCOMING_VALUES0* inFixedValues,
                                   VOID* layerData,
                                   FWPS_CLASSIFY_OUT0* classifyOut) {
     classifyOut->actionType = FWP_ACTION_PERMIT;
-    if (!g_RingBuffer) return;
-    if (((PSYSCALL_LOG_BUFFER)g_RingBuffer)->EnableLowLayers == 0) return;
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    if (!logBuf || !logBuf->CaptureEnabled) return;
+    if (logBuf->EnableLowLayers == 0 && !(logBuf->Policy.CategoryMask & NANGA_CAT_NETWORK_LOW)) return;
 
     const FWP_VALUE0* fLocalAddr  = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_IPPACKET_V4_IP_LOCAL_ADDRESS].value;
     const FWP_VALUE0* fRemoteAddr = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_IPPACKET_V4_IP_REMOTE_ADDRESS].value;
 
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY entry = NangaClaimEntry(logBuf, 0, 0, NULL, &seq);
+    if (!entry) return;
     __try {
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1;
-        index &= (RING_BUFFER_SIZE - 1);
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY));
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp);
-        // No PID at the IP layer — leave ProcessId = 0.
-        logBuf->Entries[index].ThreadId  = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
-
-        logBuf->Entries[index].Param1 = (ULONG64)fLocalAddr->uint32;
-        logBuf->Entries[index].Param3 = (ULONG64)fRemoteAddr->uint32;
-        logBuf->Entries[index].Returns.ResultStatus = 0;
-
-        MemoryBarrier();
-        logBuf->Entries[index].SSN = inbound ? 0x4E0B : 0x4E09;
-        if (layerData) logBuf->Entries[index].Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, logBuf->Entries[index].DataPayload, MAX_PAYLOAD);
+        entry->Param1 = (ULONG64)fLocalAddr->uint32;
+        entry->Param3 = (ULONG64)fRemoteAddr->uint32;
+        if (layerData) entry->Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, entry->DataPayload, MAX_PAYLOAD);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    NangaCommitEntry(entry, inbound ? 0x4E0B : 0x4E09, seq);
 }
 
 static VOID NangaClassifyIPPktV6(BOOLEAN inbound,
@@ -3351,76 +3485,51 @@ static VOID NangaClassifyIPPktV6(BOOLEAN inbound,
                                   VOID* layerData,
                                   FWPS_CLASSIFY_OUT0* classifyOut) {
     classifyOut->actionType = FWP_ACTION_PERMIT;
-    if (!g_RingBuffer) return;
-    if (((PSYSCALL_LOG_BUFFER)g_RingBuffer)->EnableLowLayers == 0) return;
+    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    if (!logBuf || !logBuf->CaptureEnabled) return;
+    if (logBuf->EnableLowLayers == 0 && !(logBuf->Policy.CategoryMask & NANGA_CAT_NETWORK_LOW)) return;
 
     const FWP_VALUE0* fLocalAddr  = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_IPPACKET_V6_IP_LOCAL_ADDRESS].value;
     const FWP_VALUE0* fRemoteAddr = &inFixedValues->incomingValue[FWPS_FIELD_OUTBOUND_IPPACKET_V6_IP_REMOTE_ADDRESS].value;
 
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY entry = NangaClaimEntry(logBuf, 0, 0, NULL, &seq);
+    if (!entry) return;
     __try {
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1;
-        index &= (RING_BUFFER_SIZE - 1);
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY));
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp);
-        logBuf->Entries[index].ThreadId  = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
-
         UCHAR* lAddr = (UCHAR*)fLocalAddr->byteArray16;
         UCHAR* rAddr = (UCHAR*)fRemoteAddr->byteArray16;
-        for (ULONG i = 0; i < 16; i++) logBuf->Entries[index].DataPayload[i]      = lAddr ? lAddr[i] : 0;
-        for (ULONG i = 0; i < 16; i++) logBuf->Entries[index].DataPayload[16 + i] = rAddr ? rAddr[i] : 0;
-        logBuf->Entries[index].Returns.ResultStatus = 0;
-
-        MemoryBarrier();
-        logBuf->Entries[index].SSN = inbound ? 0x4E0C : 0x4E0A;
-        if (layerData) logBuf->Entries[index].Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, logBuf->Entries[index].DataPayload + 32, MAX_PAYLOAD - 32);
+        for (ULONG i = 0; i < 16; i++) entry->DataPayload[i]      = lAddr ? lAddr[i] : 0;
+        for (ULONG i = 0; i < 16; i++) entry->DataPayload[16 + i] = rAddr ? rAddr[i] : 0;
+        if (layerData) entry->Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, entry->DataPayload + 32, MAX_PAYLOAD - 32);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    NangaCommitEntry(entry, inbound ? 0x4E0C : 0x4E0A, seq);
 }
 
-// ===================================================================
-// MAC Frame Ethernet callouts — per-frame at the MAC layer.
-//
-// Synthetic SSNs:
-//   0x4E0D - inbound  MAC frame Ethernet
-//   0x4E0E - outbound MAC frame Ethernet
-//
-// PID is NOT available at this layer — ProcessId is set to 0.
-// Captures: interface MAC address (6 bytes in DataPayload[0..5]),
-// EtherType (Param1), NDIS port (Param2).
-// ===================================================================
 static VOID NangaClassifyMacEthernet(BOOLEAN inbound,
                                       const FWPS_INCOMING_VALUES0* inFixedValues,
                                       VOID* layerData,
                                       FWPS_CLASSIFY_OUT0* classifyOut) {
     classifyOut->actionType = FWP_ACTION_PERMIT;
-    if (!g_RingBuffer) return;
-    if (((PSYSCALL_LOG_BUFFER)g_RingBuffer)->EnableLowLayers == 0) return;
-
-    const FWP_VALUE0* fMacAddr  = &inFixedValues->incomingValue[FWPS_FIELD_INBOUND_MAC_FRAME_ETHERNET_INTERFACE_MAC_ADDRESS].value;
-    const FWP_VALUE0* fEtherType = &inFixedValues->incomingValue[FWPS_FIELD_INBOUND_MAC_FRAME_ETHERNET_ETHER_TYPE].value;
-    const FWP_VALUE0* fNdisPort = &inFixedValues->incomingValue[FWPS_FIELD_INBOUND_MAC_FRAME_ETHERNET_NDIS_PORT].value;
-
     PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    if (!logBuf || !logBuf->CaptureEnabled) return;
+    if (logBuf->EnableLowLayers == 0 && !(logBuf->Policy.CategoryMask & NANGA_CAT_NETWORK_LOW)) return;
+
+    const FWP_VALUE0* fMacAddr   = &inFixedValues->incomingValue[FWPS_FIELD_INBOUND_MAC_FRAME_ETHERNET_INTERFACE_MAC_ADDRESS].value;
+    const FWP_VALUE0* fEtherType = &inFixedValues->incomingValue[FWPS_FIELD_INBOUND_MAC_FRAME_ETHERNET_ETHER_TYPE].value;
+    const FWP_VALUE0* fNdisPort  = &inFixedValues->incomingValue[FWPS_FIELD_INBOUND_MAC_FRAME_ETHERNET_NDIS_PORT].value;
+
+    ULONG seq = 0;
+    PSYSCALL_LOG_ENTRY entry = NangaClaimEntry(logBuf, 0, 0, NULL, &seq);
+    if (!entry) return;
     __try {
-        LONG index = InterlockedIncrement(&logBuf->WriteIndex) - 1;
-        index &= (RING_BUFFER_SIZE - 1);
-        RtlZeroMemory(&logBuf->Entries[index], sizeof(SYSCALL_LOG_ENTRY));
-        KeQueryTickCount(&logBuf->Entries[index].Timestamp);
-        logBuf->Entries[index].ThreadId  = (ULONG)(ULONG_PTR)PsGetCurrentThreadId();
-
-        // MAC address: byteArray6 is a pointer to FWP_BYTE_ARRAY6 { UINT8 byteArray6[6]; }
         if (fMacAddr->byteArray6 && fMacAddr->byteArray6->byteArray6) {
-            RtlCopyMemory(logBuf->Entries[index].DataPayload, fMacAddr->byteArray6->byteArray6, 6);
+            RtlCopyMemory(entry->DataPayload, fMacAddr->byteArray6->byteArray6, 6);
         }
-        logBuf->Entries[index].Param1 = (ULONG64)fEtherType->uint16;
-        logBuf->Entries[index].Param2 = (ULONG64)fNdisPort->uint32;
-        logBuf->Entries[index].Returns.ResultStatus = 0;
-
-        MemoryBarrier();
-        logBuf->Entries[index].SSN = inbound ? 0x4E0D : 0x4E0E;
-        // MAC: DataPayload[0..5] is MAC address. Payload at offset 6.
-        if (layerData) logBuf->Entries[index].Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, logBuf->Entries[index].DataPayload + 6, MAX_PAYLOAD - 6);
+        entry->Param1 = (ULONG64)fEtherType->uint16;
+        entry->Param2 = (ULONG64)fNdisPort->uint32;
+        if (layerData) entry->Param6 = (ULONG64)CopyLayerPayload((PNET_BUFFER_LIST)layerData, entry->DataPayload + 6, MAX_PAYLOAD - 6);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    NangaCommitEntry(entry, inbound ? 0x4E0D : 0x4E0E, seq);
 }
 
 // ===================================================================
@@ -3758,26 +3867,24 @@ VOID UnregisterWfp(VOID) {
 VOID DriverUnload(PDRIVER_OBJECT DriverObject) {
     UNREFERENCED_PARAMETER(DriverObject);
     g_DriverUnloading = TRUE;
-    // Wake any retry threads sleeping in KeWaitForSingleObject(&g_UnloadEvent).
     KeSetEvent(&g_UnloadEvent, IO_NO_INCREMENT, FALSE);
-    // Wait for the WFP retry thread to actually exit before we tear down WFP
-    // state — otherwise it could be mid-RegisterWfp while we Unregister, or
-    // touch driver code after we return (bugcheck 0xCE).
+
     if (g_WfpRetryThread) {
         KeWaitForSingleObject(g_WfpRetryThread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(g_WfpRetryThread);
         g_WfpRetryThread = NULL;
     }
+    if (g_Win32kRetryThread) {
+        KeWaitForSingleObject(g_Win32kRetryThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(g_Win32kRetryThread);
+        g_Win32kRetryThread = NULL;
+    }
     UnregisterWfp();
-    // Driver-audit teardown BEFORE any SSDT hook is removed: the worker
-    // queries the module list through the saved original
-    // NtQuerySystemInformation, and the inline trampolines live in our
-    // image. This also restores dispatch-table entries and inline patches.
     DriverAuditShutdown();
-    CmUnRegisterCallback(g_RegCookie);
-    PsSetCreateProcessNotifyRoutineEx(ProcessNotify, TRUE);
-    PsRemoveCreateThreadNotifyRoutine(ThreadNotify);
-    
+    if (g_RegCallbackRegistered) { CmUnRegisterCallback(g_RegCookie); g_RegCallbackRegistered = FALSE; }
+    if (g_ProcessNotifyRegistered) { PsSetCreateProcessNotifyRoutineEx(ProcessNotify, TRUE); g_ProcessNotifyRegistered = FALSE; }
+    if (g_ThreadNotifyRegistered) { PsRemoveCreateThreadNotifyRoutine(ThreadNotify); g_ThreadNotifyRegistered = FALSE; }
+
     if (g_SSDT) {
         REMOVE_HOOK(NtAllocVM) REMOVE_HOOK(NtProtectVM) REMOVE_HOOK(NtWriteVM) REMOVE_HOOK(NtReadVM)
         REMOVE_HOOK(NtFreeVM) REMOVE_HOOK(NtQueryVM) REMOVE_HOOK(NtQueueApc) REMOVE_HOOK(NtSetCtx)
@@ -3799,7 +3906,6 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject) {
         REMOVE_HOOK(NtSetSysInfo) REMOVE_HOOK(NtSysDebugCtl)
         REMOVE_HOOK(NtRaiseHardErr) REMOVE_HOOK(NtCreateSymLink)
         REMOVE_HOOK(NtAssignJob) REMOVE_HOOK(NtCreateTxn)
-        // Driver-audit round: file / registry / event / directory hooks.
         REMOVE_HOOK(NtOpenFile) REMOVE_HOOK(NtCreateFile)
         REMOVE_HOOK(NtReadFile) REMOVE_HOOK(NtWriteFile)
         REMOVE_HOOK(NtDevIoCtlFile) REMOVE_HOOK(NtFsCtlFile)
@@ -3812,73 +3918,65 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject) {
         REMOVE_HOOK(NtOpenDirObj)
     }
 #if defined(NANGA_ENABLE_WIN32K_HOOKS)
-    // Remove Win32k SSDT hooks
     if (g_Win32kSSDT && g_Win32kInitialized) {
         if (g_SSN_NtUserSetWindowLongPtr) RemoveWin32kSSDTHook(g_SSN_NtUserSetWindowLongPtr, g_OrigEnt_NtUserSetWindowLongPtr, g_Cave_NtUserSetWindowLongPtr);
         if (g_SSN_NtUserSetProp)          RemoveWin32kSSDTHook(g_SSN_NtUserSetProp,          g_OrigEnt_NtUserSetProp,          g_Cave_NtUserSetProp);
         if (g_SSN_NtUserSendMessage)      RemoveWin32kSSDTHook(g_SSN_NtUserSendMessage,      g_OrigEnt_NtUserSendMessage,      g_Cave_NtUserSendMessage);
         if (g_SSN_NtUserPostMessage)      RemoveWin32kSSDTHook(g_SSN_NtUserPostMessage,      g_OrigEnt_NtUserPostMessage,      g_Cave_NtUserPostMessage);
         if (g_SSN_NtUserMessageCall)      RemoveWin32kSSDTHook(g_SSN_NtUserMessageCall,      g_OrigEnt_NtUserMessageCall,      g_Cave_NtUserMessageCall);
-        DbgPrint("[SyscallLogger] Win32k hooks removed.\n");
     }
 #endif
-    // SSDT entries are restored.  Force every logical processor through a
-    // synchronisation point so no core is left mid-decode of an instruction
-    // stream that crossed the (now-deactivated) trampoline path — without
-    // this, the subsequent delay is just a hopeful sleep, not a barrier.
+    // Stop capture and run a system-wide IPI instruction-stream barrier.
+    if (g_RingBuffer) InterlockedExchange(&((PSYSCALL_LOG_BUFFER)g_RingBuffer)->CaptureEnabled, 0);
     KeIpiGenericCall(NangaUnloadIpiNoop, 0);
 
-    // Now give any thread parked inside a *blocking original syscall* —
-    // called via our hook — time to wake, return through our short epilogue
-    // (LOG_EVENT_END), and exit driver memory.  15 s covers realistic
-    // NtDelayExecution / NtWaitForSingleObject windows bounded by callers,
-    // while keeping `sc.exe stop` responsive.  Threads parked indefinitely
-    // (e.g. KeWaitForSingleObject with no timeout) cannot be handled here;
-    // that is a fundamental limitation of SSDT patching, not a bug.
-    LARGE_INTEGER delay; delay.QuadPart = -150000000LL;   // 15 s (100ns units)
-    KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    // Deterministic active-hook drain: wait until all non-blocking hooks exit
+    // (usually < 2 ms), and if any blocking hook is parked, allow a bounded
+    // grace window (up to 5 s, checking every 50 ms so clean stops finish fast!).
+    LARGE_INTEGER step;
+    step.QuadPart = -500000LL; // 50 ms
+    for (int i = 0; i < 100; i++) {
+        LONG active = g_ActiveHookCalls;
+        if (active <= 0) break;
+        if (i >= 10 && active <= g_ActiveBlockingCalls) break;
+        KeDelayExecutionThread(KernelMode, FALSE, &step);
+    }
+    DbgPrint("[SyscallLogger] Unload drain complete (active=%ld, blocking=%ld)\n",
+             g_ActiveHookCalls, g_ActiveBlockingCalls);
 
     if (g_NtdllProc) { ObDereferenceObject(g_NtdllProc); g_NtdllProc = NULL; }
 
-    // CRITICAL: null g_RingBuffer atomically BEFORE the unmap call.  All
-    // hook macros early-out on `!g_RingBuffer`; without nulling first, a
-    // straggler hook that passed the check pre-drain (yet got descheduled
-    // before its first store) would touch unmapped memory when it resumes
-    // after MmUnmapViewInSystemSpace.  MemoryBarrier makes the NULL visible
-    // to all cores before we release the VA range to the OS.
+    if (g_InjectEvent) { ObDereferenceObject(g_InjectEvent); g_InjectEvent = NULL; }
+    if (g_hInjectEvent) { ZwClose(g_hInjectEvent); g_hInjectEvent = NULL; }
+
     PVOID rb = InterlockedExchangePointer((PVOID*)&g_RingBuffer, NULL);
     MemoryBarrier();
     if (rb) MmUnmapViewInSystemSpace(rb);
     if (g_hSection) { ZwClose(g_hSection); g_hSection = NULL; }
-    DbgPrint("[SyscallLogger] [-] Process Tree Nanga Sensor Unloaded.\n");
+    DbgPrint("[SyscallLogger] [-] Process Tree Nanga Sensor v2 Unloaded.\n");
 }
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) {
     DriverObject->DriverUnload = DriverUnload;
 
-    // Cache the service registry path so ReadSsnOverride() can resolve
-    // <ServicePath>\Parameters\Ssns at hook-install time.  The IO manager
-    // owns RegistryPath and frees it after DriverEntry returns, so we
-    // must deep-copy into a driver-owned buffer.
     if (RegistryPath && RegistryPath->Buffer && RegistryPath->Length > 0 &&
         RegistryPath->Length < sizeof(g_RegistryPathBuf)) {
         RtlCopyMemory(g_RegistryPathBuf, RegistryPath->Buffer, RegistryPath->Length);
         g_RegistryPath.Buffer        = g_RegistryPathBuf;
         g_RegistryPath.Length        = RegistryPath->Length;
         g_RegistryPath.MaximumLength = sizeof(g_RegistryPathBuf);
-        DbgPrint("[SyscallLogger] Service registry path: %wZ\n", &g_RegistryPath);
     }
-    // Manual-reset, initially non-signaled. DriverUnload sets it to wake any
-    // sleeping retry thread immediately.
+    InitDynamicOffsets();
+
     KeInitializeEvent(&g_UnloadEvent, NotificationEvent, FALSE);
-    ExInitializeFastMutex(&g_PidCacheLock);
     RtlZeroMemory(g_PidCache, sizeof(g_PidCache));
-    ExInitializeFastMutex(&g_HandleCacheLock);
+    g_PidCacheLock = 0;
     RtlZeroMemory(g_HandleCache, sizeof(g_HandleCache));
+    for (ULONG _s = 0; _s < HANDLE_CACHE_SHARDS; _s++) g_HandleCacheLocks[_s] = 0;
+    g_TrackedPidLock = 0;
+
     if (!NT_SUCCESS(CreateSharedMemory())) return STATUS_UNSUCCESSFUL;
 
-    // Resolve optional Ps* exports at runtime so the driver links cleanly
-    // across WDK versions where these names aren't in the import lib.
     {
         UNICODE_STRING n;
         RtlInitUnicodeString(&n, L"PsGetNextProcess");
@@ -3887,22 +3985,23 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         g_PsGetProcessWin32Process = (PsGetProcessWin32Process_t)MmGetSystemRoutineAddress(&n);
         RtlInitUnicodeString(&n, L"PsGetProcessInheritedFromUniqueProcessId");
         g_PsGetProcessInheritedFromUniqueProcessId = (PsGetProcessInheritedFromUniqueProcessId_t)MmGetSystemRoutineAddress(&n);
+        RtlInitUnicodeString(&n, L"PsGetProcessWow64Process");
+        g_PsGetProcessWow64Process = (PsGetProcessWow64Process_t)MmGetSystemRoutineAddress(&n);
     }
 
     UNICODE_STRING altitude = RTL_CONSTANT_STRING(L"320000");
-    CmRegisterCallbackEx(RegistryCallback, &altitude, DriverObject, NULL, &g_RegCookie, NULL);
+    if (NT_SUCCESS(CmRegisterCallbackEx(RegistryCallback, &altitude, DriverObject, NULL, &g_RegCookie, NULL)))
+        g_RegCallbackRegistered = TRUE;
     {
-        // Ex variant requires IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY in the
-        // PE header (linker /INTEGRITYCHECK).  If we got built without it,
-        // the call returns STATUS_ACCESS_DENIED and we lose command-line
-        // capture for child processes — log loudly so it's not a silent gap.
         NTSTATUS pn = PsSetCreateProcessNotifyRoutineEx(ProcessNotify, FALSE);
-        if (!NT_SUCCESS(pn)) {
-            DbgPrint("[SyscallLogger] PsSetCreateProcessNotifyRoutineEx FAILED 0x%08X — "
-                     "rebuild with /INTEGRITYCHECK to capture child command lines.\n", pn);
+        if (NT_SUCCESS(pn)) {
+            g_ProcessNotifyRegistered = TRUE;
+        } else {
+            DbgPrint("[SyscallLogger] PsSetCreateProcessNotifyRoutineEx FAILED 0x%08X — rebuild with /INTEGRITYCHECK.\n", pn);
         }
     }
-    PsSetCreateThreadNotifyRoutine(ThreadNotify);
+    if (NT_SUCCESS(PsSetCreateThreadNotifyRoutine(ThreadNotify)))
+        g_ThreadNotifyRegistered = TRUE;
 
     g_SSDT = LocateSSDT();
     if (g_SSDT) {
@@ -4000,7 +4099,10 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     if (!g_Win32kInitialized) {
         HANDLE hWin32kThread = NULL;
         NTSTATUS ts = PsCreateSystemThread(&hWin32kThread, THREAD_ALL_ACCESS, NULL, NULL, NULL, Win32kRetryThread, NULL);
-        if (NT_SUCCESS(ts)) ZwClose(hWin32kThread);
+        if (NT_SUCCESS(ts)) {
+            ObReferenceObjectByHandle(hWin32kThread, SYNCHRONIZE, *PsThreadType, KernelMode, &g_Win32kRetryThread, NULL);
+            ZwClose(hWin32kThread);
+        }
     }
 #endif
     // Driver-audit worker (target resolution, unload detection, inline-hook

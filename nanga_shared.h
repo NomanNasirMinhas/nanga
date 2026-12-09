@@ -1,57 +1,84 @@
 #ifndef NANGA_SHARED_H
 #define NANGA_SHARED_H
 
-// Shared wire format between driver.c, minifilter.c and reader.cpp.
+// Shared wire format v2 between driver.c, driver_audit.c, minifilter.c, and reader.cpp.
 // Types (LARGE_INTEGER, ULONG, ULONG64, UCHAR) are provided by the
 // including translation unit (ntifs.h / fltKernel.h / windows.h).
 
-// Must be a power of two — index is masked with (RING_BUFFER_SIZE - 1). Sized
-// for capture-all mode: at ~70k events/sec on a moderately busy box the prior
-// 4096 wrapped every ~57 ms and the reader's overflow-skip silently lost real
-// events (NtAllocateVM target=remote, the file-rename phase of a sample, etc).
-// 65536 gives ~0.9 s of headroom; ring = 65536 * 854 ≈ 56 MB — trivial for a
-// non-paged kernel section on 64-bit.
-#define RING_BUFFER_SIZE    65536
-#define MAX_PAYLOAD         256
-#define MAX_WRITTEN_DATA    256
-#define MAX_TRACKED_PIDS    1024
-#define MAX_IMAGE_NAME      16   // EPROCESS->ImageFileName is 15 + NUL
+#define NANGA_SHARED_MAGIC    0x4E414E47UL  // 'NANG'
+#define NANGA_SHARED_VERSION  2UL
 
-// Bit 31 of the SSN field flags a direct/indirect syscall (user-mode RIP
-// outside ntdll.dll).  Real SSNs are 0..0xFFF so bits 12-30 are also free
-// for future flags.  The reader masks this off before name lookup and
-// reports it as a separate "direct_syscall" JSON field.
-#define SSN_FLAG_DIRECT_SYSCALL  0x80000000UL
+// Per-CPU lock-free ring buffer lanes: 16 cache-line-isolated lanes x 4096 slots
+// = 65,536 total slots (~60 MB). Eliminates cross-core WriteIndex cache-line
+// contention while keeping O(1) wait-free claiming legal at DISPATCH_LEVEL.
+#define RING_CPU_LANES        16
+#define PER_CPU_RING_SIZE     4096          // must be power of two
+#define RING_BUFFER_SIZE      (RING_CPU_LANES * PER_CPU_RING_SIZE)
 
-// Bit 30 flags a syscall event whose kernel-mode caller was resolved to the
-// audited driver's image (kernel Zw caller flowing through the SSDT). The
-// SSN itself remains the real syscall number; the reader masks this off and
-// reports it as a separate "driver_origin" JSON field.
-#define SSN_FLAG_DRIVER_ORIGIN   0x40000000UL
+#define MAX_PAYLOAD           256
+#define MAX_WRITTEN_DATA      256
+#define MAX_TRACKED_PIDS      2048
+#define MAX_IMAGE_NAME        16            // EPROCESS->ImageFileName is 15 + NUL
+#define MAX_STACK_FRAMES      6             // top user-mode return addresses
+#define MAX_EXCLUDED_IMAGES   32            // kernel-side image denylist
+
+// SSN high-bit telemetry flags (real NT SSNs are 0..0xFFF; synthetic <= 0xFFFF).
+#define SSN_FLAG_DIRECT_SYSCALL   0x80000000UL  // user RIP outside ntdll.dll
+#define SSN_FLAG_DRIVER_ORIGIN    0x40000000UL  // kernel Zw caller inside audited driver
+#define SSN_FLAG_INDIRECT_SYSCALL 0x20000000UL  // RIP inside ntdll, but caller frame outside ntdll/system or unbacked
+#define SSN_FLAG_WOW64            0x10000000UL  // caller is a 32-bit WoW64 process
+#define SSN_ALL_FLAGS_MASK        0xF0000000UL
+
+// Per-entry EntryFlags bitmask
+#define ENTRY_FLAG_WOW64             0x01
+#define ENTRY_FLAG_UNBACKED_CALLER   0x02
+#define ENTRY_FLAG_INDIRECT_SYSCALL  0x04
+#define ENTRY_FLAG_DELETE_SNAPSHOT   0x08
+#define ENTRY_FLAG_ASYNC_COMPLETION  0x10
+#define ENTRY_FLAG_PPID_SPOOFED      0x20
 
 // ---------------------------------------------------------------------------
-// Driver-audit synthetic SSN family (bits 12+ are free, see above).
-// Behavioral monitoring of a target loaded driver: IOCTLs it receives and
-// kernel functions it calls, streamed as JSONL like user-mode captures.
+// Synthetic SSN assignments
 // ---------------------------------------------------------------------------
-#define SSN_DRIVER_INFO    0xD01  // target acquired: P1=ImageBase P2=ImageSize P3=DriverObject P4=DeviceCount; payload=driver file name
-#define SSN_DRIVER_IOCTL   0xD02  // IRP_MJ_DEVICE_CONTROL/_INTERNAL_DEVICE_CONTROL: P1=IoControlCode P2=InLen P3=OutLen P4=ReturnedLen P5=RequestorPid P6=Major; payload=device name; written_data=input buffer
-#define SSN_DRIVER_IRP     0xD03  // IRP_MJ_CREATE/CLOSE/CLEANUP/READ/WRITE: P1=Major P2=Length P5=RequestorPid; payload=device name
-#define SSN_DRIVER_API     0xD04  // inline-hooked kernel API called by target: P1..P8=args; payload=API name (+"|string" args); written_data=pointer-arg preview
-#define SSN_DRIVER_LOAD    0xD05  // target driver loaded: P1=ImageBase P2=ImageSize P5=caller PID; payload=image path/service key
-#define SSN_DRIVER_UNLOAD  0xD06  // target driver unloading: P1=ImageBase; payload=image path
-#define SSN_DRIVER_MIN     0xD01
-#define SSN_DRIVER_MAX     0xD0F  // 0xD00 and 0xD07-0xD0F reserved
+// Minifilter: 0xF01-0xF09 existing IRP_MJ ops; 0xF0A = delete/overwrite snapshot trigger
+#define SSN_FS_DELETE_SNAPSHOT  0xF0A
 
-#define MAX_DRIVER_NAME      32   // driver file basename, NUL-terminated
-#define MAX_TRACKED_DRIVERS  8
+// Driver-audit synthetic SSN family
+#define SSN_DRIVER_INFO         0xD01  // target acquired: P1=ImageBase P2=ImageSize P3=DriverObject P4=DeviceCount; payload=driver file name
+#define SSN_DRIVER_IOCTL        0xD02  // IRP_MJ_DEVICE_CONTROL/_INTERNAL_DEVICE_CONTROL
+#define SSN_DRIVER_IRP          0xD03  // IRP_MJ_CREATE/CLOSE/CLEANUP/READ/WRITE
+#define SSN_DRIVER_API          0xD04  // inline-hooked kernel API called by target
+#define SSN_DRIVER_LOAD         0xD05  // target driver loaded
+#define SSN_DRIVER_UNLOAD       0xD06  // target driver unloading
+#define SSN_DRIVER_IOCTL_DONE   0xD07  // async IOCTL completion routine result
+#define SSN_DRIVER_MIN          0xD01
+#define SSN_DRIVER_MAX          0xD0F
+
+#define MAX_DRIVER_NAME         32     // driver file basename, NUL-terminated
+#define MAX_TRACKED_DRIVERS     8
+
+// Kernel-side category filter bitmask (NANGA_FILTER_POLICY.CategoryMask)
+#define NANGA_CAT_KERNEL            (1UL << 0)
+#define NANGA_CAT_FILE              (1UL << 1)
+#define NANGA_CAT_REGISTRY          (1UL << 2)
+#define NANGA_CAT_NETWORK_ALE       (1UL << 3)
+#define NANGA_CAT_NETWORK_TRANSPORT (1UL << 4)
+#define NANGA_CAT_NETWORK_LOW       (1UL << 5)
+#define NANGA_CAT_PROCESS           (1UL << 6)
+#define NANGA_CAT_THREAD            (1UL << 7)
+#define NANGA_CAT_WIN32K            (1UL << 8)
+#define NANGA_CAT_DRIVER            (1UL << 9)
+#define NANGA_CAT_ALL               0xFFFFFFFFUL
+#define NANGA_CAT_DEFAULT           (NANGA_CAT_ALL & ~NANGA_CAT_NETWORK_LOW)
+
+// Kernel filter modes (NANGA_FILTER_POLICY.FilterMode)
+#define NANGA_FILTER_CAPTURE_ALL    0  // record all processes (filter at stop in reader)
+#define NANGA_FILTER_TARGETED_ONLY  1  // drop untracked PIDs in kernel before claiming a slot
 
 #pragma pack(push, 1)
 
 // ---------------------------------------------------------------------------
-// Named return / output fields. Only the fields a particular syscall actually
-// produces are populated — the rest stay zero. The userland reader walks
-// every member and emits non-zero ones into the JSONL "returns" object.
+// Named return / output fields. Only populated fields are non-zero.
 // ResultStatus carries the raw NTSTATUS for every event.
 // ---------------------------------------------------------------------------
 typedef struct _SYSCALL_RETURNS {
@@ -84,28 +111,44 @@ typedef struct _SYSCALL_RETURNS {
     ULONG64 ResultStatus;            // NTSTATUS — present on every event
 } SYSCALL_RETURNS, *PSYSCALL_RETURNS;
 
+// ---------------------------------------------------------------------------
+// Single telemetry record (916 bytes).
+// Commit protocol (seqlock-style):
+//   1. Writer claims monotonic `rawIdx = InterlockedIncrement(&lane->WriteIndex) - 1`.
+//   2. Writer populates all fields (SSN, Params, Payload, WrittenData, Returns, StackFrames).
+//   3. Writer issues MemoryBarrier(), then writes `Sequence = (ULONG)(rawIdx + 1)`
+//      (if wrap hits 0, uses 1; wait — reader matches `(ULONG)(readIdx + 1)`).
+//   4. Reader checks `Sequence == expected`, copies locally, barriers, and re-checks
+//      `Sequence == expected` to guarantee zero torn reads.
+// ---------------------------------------------------------------------------
 typedef struct _SYSCALL_LOG_ENTRY {
-    LARGE_INTEGER Timestamp;                       //   0
-    ULONG         ProcessId;                       //   8  caller PID
-    ULONG         ParentProcessId;                 //  12  caller's parent
-    ULONG         ThreadId;                        //  16
-    ULONG         TargetProcessId;                 //  20  resolved from HANDLE arg (0 if N/A)
-    ULONG         SSN;                             //  24
-    UCHAR         ImageName[MAX_IMAGE_NAME];       //  28
-    UCHAR         TargetImageName[MAX_IMAGE_NAME]; //  44
-    ULONG64       Param1;                          //  60
-    ULONG64       Param2;                          //  68
-    ULONG64       Param3;                          //  76
-    ULONG64       Param4;                          //  84
-    ULONG64       Param5;                          //  92
-    ULONG64       Param6;                          // 100
-    ULONG64       Param7;                          // 108
-    ULONG64       Param8;                          // 116
-    UCHAR         DataPayload[MAX_PAYLOAD];        // 124
-    UCHAR         WrittenData[MAX_WRITTEN_DATA];    // 380
-    USHORT        WrittenDataLen;                  // 636
-    SYSCALL_RETURNS Returns;                       // 638 (216 bytes)
-} SYSCALL_LOG_ENTRY, *PSYSCALL_LOG_ENTRY;          // 854 bytes total
+    LARGE_INTEGER  Timestamp;                      //   0  KeQuerySystemTimePrecise (100ns UTC)
+    volatile ULONG Sequence;                       //   8  commit sentinel (rawIdx + 1)
+    ULONG          ProcessId;                      //  12  caller PID
+    ULONG          ParentProcessId;                //  16  caller's parent
+    ULONG          ThreadId;                       //  20
+    ULONG          TargetProcessId;                //  24  resolved from HANDLE arg (0 if N/A)
+    ULONG          SSN;                            //  28  syscall number + SSN_FLAG_* high bits
+    UCHAR          ImageName[MAX_IMAGE_NAME];      //  32
+    UCHAR          TargetImageName[MAX_IMAGE_NAME];//  48
+    ULONG64        Param1;                         //  64
+    ULONG64        Param2;                         //  72
+    ULONG64        Param3;                         //  80
+    ULONG64        Param4;                         //  88
+    ULONG64        Param5;                         //  96
+    ULONG64        Param6;                         // 104
+    ULONG64        Param7;                         // 112
+    ULONG64        Param8;                         // 120
+    ULONG64        UserRip;                        // 128  user-mode trap frame RIP
+    ULONG64        StackFrames[MAX_STACK_FRAMES];  // 136  top user-mode return addresses
+    UCHAR          StackDepth;                     // 184  0..MAX_STACK_FRAMES
+    UCHAR          EntryFlags;                     // 185  ENTRY_FLAG_*
+    USHORT         WrittenDataLen;                 // 186  0..MAX_WRITTEN_DATA
+    ULONG          Reserved0;                      // 188  8-byte alignment padding
+    UCHAR          DataPayload[MAX_PAYLOAD];       // 192
+    UCHAR          WrittenData[MAX_WRITTEN_DATA];  // 448
+    SYSCALL_RETURNS Returns;                       // 704  (216 bytes)
+} SYSCALL_LOG_ENTRY, *PSYSCALL_LOG_ENTRY;          // 920 bytes total
 
 // Cross-platform compile-time size guard.
 #if defined(__cplusplus)
@@ -116,25 +159,51 @@ typedef struct _SYSCALL_LOG_ENTRY {
   #define NANGA_STATIC_ASSERT(expr, msg) _Static_assert(expr, msg)
 #endif
 
-NANGA_STATIC_ASSERT(sizeof(SYSCALL_LOG_ENTRY) == 854, "SYSCALL_LOG_ENTRY layout drift");
+NANGA_STATIC_ASSERT(sizeof(SYSCALL_LOG_ENTRY) == 920, "SYSCALL_LOG_ENTRY layout drift");
+
+// Cache-line-isolated per-CPU ring lane.
+typedef struct _CPU_RING_BUFFER {
+    volatile LONG WriteIndex;
+    UCHAR         _CachePad[60];                   // isolate WriteIndex on its own 64B cache line
+    SYSCALL_LOG_ENTRY Entries[PER_CPU_RING_SIZE];
+} CPU_RING_BUFFER, *PCPU_RING_BUFFER;
+
+// Kernel-side dynamic noise/event filter policy (written by reader, read lock-free by kernel).
+typedef struct _NANGA_FILTER_POLICY {
+    volatile ULONG CategoryMask;                   // NANGA_CAT_* bitmask
+    volatile LONG  FilterMode;                     // NANGA_FILTER_CAPTURE_ALL (0) or TARGETED_ONLY (1)
+    volatile LONG  DropNoisyQueries;               // 1 = suppress NtQuery*/NtClose for untracked PIDs
+    volatile LONG  CaptureStackTraces;             // 1 = capture user-mode stack frames on high-signal syscalls
+    volatile LONG  ExcludedImageCount;
+    UCHAR          ExcludedImages[MAX_EXCLUDED_IMAGES][MAX_IMAGE_NAME];
+} NANGA_FILTER_POLICY, *PNANGA_FILTER_POLICY;
 
 typedef struct _SYSCALL_LOG_BUFFER {
-    volatile LONG  WriteIndex;
+    ULONG          Magic;                          // NANGA_SHARED_MAGIC
+    ULONG          Version;                        // NANGA_SHARED_VERSION
+    ULONG          LaneCount;                      // RING_CPU_LANES
+    ULONG          SlotsPerLane;                   // PER_CPU_RING_SIZE
+    LARGE_INTEGER  QpcFrequency;                   // kernel KeQueryPerformanceCounter frequency
     volatile LONG  PidCount;
     volatile ULONG TrackedPids[MAX_TRACKED_PIDS];
-    SYSCALL_LOG_ENTRY Entries[RING_BUFFER_SIZE];
-    volatile LONG  EnableLowLayers;  // 0 = IP Packet/MAC disabled, 1 = enabled
-    volatile ULONG InjectorPid;     // reader's own PID when -i is on; 0 = no suppression
-    volatile LONG  CaptureEnabled;  // 0 = quiet (no ring writes), 1 = log everything
-    volatile LONG  DroppedEvents;   // reader-incremented count of ring entries overwritten before drain
-    // ---- Driver audit (appended; reader/driver/minifilter must all rebuild) ----
-    volatile LONG  DriverTrackMode;  // 0=off, 1=explicit name, 2=auto (drivers loaded by tracked PIDs); reader-written
-    UCHAR          TrackedDriverName[MAX_DRIVER_NAME];   // ANSI basename, NUL-terminated; reader-written (mode 1)
-    volatile LONG  DriverTrackSeq;   // reader increments after each name write; kernel polls
-    volatile LONG  DriverAuditStatus; // kernel: 0=idle 1=resolving 2=active 3=name-not-found 4=hook-failed
-    volatile LONG  TrackedDriverCount; // kernel-written count of audited driver names
-    UCHAR          TrackedDrivers[MAX_TRACKED_DRIVERS][MAX_DRIVER_NAME]; // kernel-written, reader prints them
+    volatile LONG  EnableLowLayers;                // legacy mirror of NANGA_CAT_NETWORK_LOW
+    volatile ULONG InjectorPid;                    // reader's own PID; 0 = no suppression
+    volatile LONG  CaptureEnabled;                 // 0 = quiet (no ring writes), 1 = active
+    volatile LONG  DroppedEvents;                  // reader-incremented overflow + torn-read count
+    volatile LONG  EarlyInjectEnabled;             // 1 = signal \BaseNamedObjects\NangaInjectEvent on new tracked PID
+    // ---- Kernel-side filtering policy ----
+    NANGA_FILTER_POLICY Policy;
+    // ---- Driver audit control plane ----
+    volatile LONG  DriverTrackMode;                // 0=off, 1=explicit name, 2=auto (drivers loaded by tracked PIDs)
+    UCHAR          TrackedDriverName[MAX_DRIVER_NAME];
+    volatile LONG  DriverTrackSeq;                 // reader increments after each name write
+    volatile LONG  DriverAuditStatus;              // 0=idle 1=resolving 2=active 3=name-not-found 4=hook-failed
+    volatile LONG  TrackedDriverCount;
+    UCHAR          TrackedDrivers[MAX_TRACKED_DRIVERS][MAX_DRIVER_NAME];
+    // ---- Per-CPU lock-free ring lanes (placed last for clean layout) ----
+    CPU_RING_BUFFER Lanes[RING_CPU_LANES];
 } SYSCALL_LOG_BUFFER, *PSYSCALL_LOG_BUFFER;
+
 #pragma pack(pop)
 
 #endif // NANGA_SHARED_H
