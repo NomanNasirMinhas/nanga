@@ -216,8 +216,17 @@ if ($Command -in @("Sign", "All")) {
     if ($signtoolPath -and (Test-Path $signtoolPath)) {
         foreach ($driver in @($CoreSys, $MiniSys)) {
             if (Test-Path $driver) {
-                & $signtoolPath sign /f $pfxPath /p $certPass /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $driver | Out-Null
-                Write-Host "[+] Signed successfully: $driver" -ForegroundColor Cyan
+                & $signtoolPath sign /f $pfxPath /p $certPass /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $driver 2>&1 | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    # Offline VM fallback: sign without external timestamp server
+                    & $signtoolPath sign /f $pfxPath /p $certPass /fd SHA256 $driver 2>&1 | Out-Null
+                }
+                if ($LASTEXITCODE -eq 0) {
+                    Write-Host "[+] Signed successfully: $driver" -ForegroundColor Cyan
+                } else {
+                    Write-Host "[!] Failed to sign $driver (exit $LASTEXITCODE)" -ForegroundColor Red
+                    exit 1
+                }
             } else {
                 Write-Host "[!] Could not find $driver to sign." -ForegroundColor Yellow
             }

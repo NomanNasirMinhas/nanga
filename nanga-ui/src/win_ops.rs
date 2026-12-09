@@ -263,12 +263,56 @@ fn stop_single_service(svc_name: &str) -> Result<(), String> {
     }
 }
 
-/// Strict startup order: Nanga_Core first (creates shared ring), then Nanga_Minifilter.
+fn is_file_authenticode_signed(path: &Path) -> bool {
+    let ps = format!(
+        "(Get-AuthenticodeSignature '{}').Status -ne 'NotSigned'",
+        path.to_string_lossy().replace('\'', "''")
+    );
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("True"))
+        .unwrap_or(false)
+}
+
+/// Auto-signs .sys binaries if unsigned, auto-installs services if not installed,
+/// then starts strictly in order: Nanga_Core first (creates shared ring), then Nanga_Minifilter.
 pub fn start_drivers() -> Result<String, String> {
+    let mut actions: Vec<&str> = Vec::new();
+
+    // 1. Check if driver.sys or minifilter.sys needs self-signing
+    let core_sys = find_repo_and_bin("driver.sys");
+    let mini_sys = find_repo_and_bin("minifilter.sys");
+    let needs_sign = match (&core_sys, &mini_sys) {
+        (Some(c), Some(m)) => !is_file_authenticode_signed(c) || !is_file_authenticode_signed(m),
+        (Some(c), None) => !is_file_authenticode_signed(c),
+        (None, Some(m)) => !is_file_authenticode_signed(m),
+        (None, None) => false,
+    };
+    if needs_sign {
+        run_manager_action("Sign")
+            .map_err(|e| format!("Auto self-sign failed: {}", e))?;
+        actions.push("self-signed drivers");
+    }
+
+    // 2. Check if either Windows service is not installed yet
+    let core_st = query_service_state("Nanga_Core");
+    let mini_st = query_service_state("Nanga_Minifilter");
+    if core_st == "NOT_INSTALLED" || mini_st == "NOT_INSTALLED" {
+        run_manager_action("Install")
+            .map_err(|e| format!("Auto install failed: {}", e))?;
+        actions.push("installed services");
+        thread::sleep(Duration::from_millis(300));
+    }
+
+    // 3. Start Nanga_Core first, then Nanga_Minifilter
     start_single_service("Nanga_Core")?;
     thread::sleep(Duration::from_millis(400));
     start_single_service("Nanga_Minifilter")?;
-    Ok("Nanga_Core and Nanga_Minifilter are running.".into())
+    actions.push("started Nanga_Core & Nanga_Minifilter");
+
+    Ok(format!("Drivers ready: {}.", actions.join(" → ")))
 }
 
 /// Strict shutdown order: Nanga_Minifilter first, then Nanga_Core.

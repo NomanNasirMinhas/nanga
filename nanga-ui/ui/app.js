@@ -47,9 +47,23 @@ async function refreshHealth() {
     setPill("pill-mini", `Minifilter: ${h.minifilter}`, h.minifilter === "RUNNING" ? "ok" : h.minifilter === "STOPPED" ? "warn" : "err");
     setPill("pill-disk", `Disk: ${h.free_disk_gb} GB`, h.free_disk_gb > 5 ? "ok" : "warn");
 
-    $("btn-stop-drv").disabled = state.captureActive;
+    const startBtn = $("btn-start-drv");
+    const stopBtn = $("btn-stop-drv");
+    const coreUp = h.core_driver === "RUNNING";
+    const miniUp = h.minifilter === "RUNNING";
+    startBtn.classList.remove("btn-active-on", "btn-active-partial");
+    stopBtn.classList.remove("btn-active-off");
+    if (coreUp && miniUp) {
+      startBtn.classList.add("btn-active-on");
+    } else if (coreUp || miniUp) {
+      startBtn.classList.add("btn-active-partial");
+    } else {
+      stopBtn.classList.add("btn-active-off");
+    }
+
+    stopBtn.disabled = state.captureActive;
     const warn = $("launch-driver-warn");
-    if (h.core_driver !== "RUNNING") warn.classList.remove("hidden");
+    if (!coreUp) warn.classList.remove("hidden");
     else warn.classList.add("hidden");
   } catch (e) {
     toast("Health check failed: " + e, true);
@@ -634,20 +648,40 @@ async function executeSql() {
 async function init() {
   // Header controls
   $("btn-start-drv").addEventListener("click", async () => {
+    const startBtn = $("btn-start-drv");
+    const stopBtn = $("btn-stop-drv");
+    startBtn.disabled = true;
+    stopBtn.disabled = true;
     try {
-      toast("Starting Nanga_Core then Nanga_Minifilter...");
+      toast("Checking signatures/services & starting Nanga_Core → Nanga_Minifilter...");
       const msg = await invoke("start_drivers");
       toast(msg);
       await refreshHealth();
-    } catch (e) { toast(String(e), true); }
+    } catch (e) {
+      toast(String(e), true);
+      await refreshHealth();
+    } finally {
+      startBtn.disabled = false;
+      stopBtn.disabled = state.captureActive;
+    }
   });
   $("btn-stop-drv").addEventListener("click", async () => {
+    const startBtn = $("btn-start-drv");
+    const stopBtn = $("btn-stop-drv");
+    startBtn.disabled = true;
+    stopBtn.disabled = true;
     try {
-      toast("Stopping Nanga_Minifilter then Nanga_Core...");
+      toast("Stopping Nanga_Minifilter → Nanga_Core...");
       const msg = await invoke("stop_drivers");
       toast(msg);
       await refreshHealth();
-    } catch (e) { toast(String(e), true); }
+    } catch (e) {
+      toast(String(e), true);
+      await refreshHealth();
+    } finally {
+      startBtn.disabled = false;
+      stopBtn.disabled = state.captureActive;
+    }
   });
   $("btn-sync-ssns").addEventListener("click", async () => {
     try {
