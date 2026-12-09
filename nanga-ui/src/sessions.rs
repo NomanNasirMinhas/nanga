@@ -77,6 +77,9 @@ pub fn list_sessions() -> Vec<SessionListItem> {
             continue;
         }
         let name = ent.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
         let modified_epoch = ent
             .metadata()
             .and_then(|m| m.modified())
@@ -162,10 +165,17 @@ pub fn load_session_bundle(run_dir: &str) -> Result<Value, String> {
     } else if let Ok(rd) = fs::read_dir(dir) {
         for e in rd.flatten() {
             let fnm = e.file_name().to_string_lossy().to_string();
-            if fnm.starts_with("writevm_") || fnm.starts_with("unpacked_") || fnm.starts_with("deleted_") {
-                let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
-                dumps.push(json!({"filename": fnm, "size": sz}));
-            }
+            let kind = if fnm.starts_with("writevm_") {
+                "WRITEVM"
+            } else if fnm.starts_with("unpacked_") {
+                "UNPACKED"
+            } else if fnm.starts_with("deleted_") {
+                "DELETED_FILE"
+            } else {
+                continue;
+            };
+            let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+            dumps.push(json!({"filename": fnm, "kind": kind, "size": sz}));
         }
     }
 

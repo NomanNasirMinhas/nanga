@@ -300,7 +300,10 @@ async function openSession(runDir) {
     const bundle = await invoke("load_session_bundle", { runDir });
     state.currentSessionDir = runDir;
     state.currentBundle = bundle;
+    state.currentDump = null;
     state.tlOffset = 0;
+    $("dump-viewer-title").textContent = "Hex & Strings Inspector";
+    $("dump-viewer-body").textContent = "Select a dumped .bin file on the left to inspect its hex bytes and extracted strings.";
     renderSessionList();
     renderSessionExplorer(bundle);
     showView("session");
