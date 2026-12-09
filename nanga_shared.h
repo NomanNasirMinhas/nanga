@@ -23,6 +23,29 @@
 // reports it as a separate "direct_syscall" JSON field.
 #define SSN_FLAG_DIRECT_SYSCALL  0x80000000UL
 
+// Bit 30 flags a syscall event whose kernel-mode caller was resolved to the
+// audited driver's image (kernel Zw caller flowing through the SSDT). The
+// SSN itself remains the real syscall number; the reader masks this off and
+// reports it as a separate "driver_origin" JSON field.
+#define SSN_FLAG_DRIVER_ORIGIN   0x40000000UL
+
+// ---------------------------------------------------------------------------
+// Driver-audit synthetic SSN family (bits 12+ are free, see above).
+// Behavioral monitoring of a target loaded driver: IOCTLs it receives and
+// kernel functions it calls, streamed as JSONL like user-mode captures.
+// ---------------------------------------------------------------------------
+#define SSN_DRIVER_INFO    0xD01  // target acquired: P1=ImageBase P2=ImageSize P3=DriverObject P4=DeviceCount; payload=driver file name
+#define SSN_DRIVER_IOCTL   0xD02  // IRP_MJ_DEVICE_CONTROL/_INTERNAL_DEVICE_CONTROL: P1=IoControlCode P2=InLen P3=OutLen P4=ReturnedLen P5=RequestorPid P6=Major; payload=device name; written_data=input buffer
+#define SSN_DRIVER_IRP     0xD03  // IRP_MJ_CREATE/CLOSE/CLEANUP/READ/WRITE: P1=Major P2=Length P5=RequestorPid; payload=device name
+#define SSN_DRIVER_API     0xD04  // inline-hooked kernel API called by target: P1..P8=args; payload=API name (+"|string" args); written_data=pointer-arg preview
+#define SSN_DRIVER_LOAD    0xD05  // target driver loaded: P1=ImageBase P2=ImageSize P5=caller PID; payload=image path/service key
+#define SSN_DRIVER_UNLOAD  0xD06  // target driver unloading: P1=ImageBase; payload=image path
+#define SSN_DRIVER_MIN     0xD01
+#define SSN_DRIVER_MAX     0xD0F  // 0xD00 and 0xD07-0xD0F reserved
+
+#define MAX_DRIVER_NAME      32   // driver file basename, NUL-terminated
+#define MAX_TRACKED_DRIVERS  8
+
 #pragma pack(push, 1)
 
 // ---------------------------------------------------------------------------
@@ -104,6 +127,13 @@ typedef struct _SYSCALL_LOG_BUFFER {
     volatile ULONG InjectorPid;     // reader's own PID when -i is on; 0 = no suppression
     volatile LONG  CaptureEnabled;  // 0 = quiet (no ring writes), 1 = log everything
     volatile LONG  DroppedEvents;   // reader-incremented count of ring entries overwritten before drain
+    // ---- Driver audit (appended; reader/driver/minifilter must all rebuild) ----
+    volatile LONG  DriverTrackMode;  // 0=off, 1=explicit name, 2=auto (drivers loaded by tracked PIDs); reader-written
+    UCHAR          TrackedDriverName[MAX_DRIVER_NAME];   // ANSI basename, NUL-terminated; reader-written (mode 1)
+    volatile LONG  DriverTrackSeq;   // reader increments after each name write; kernel polls
+    volatile LONG  DriverAuditStatus; // kernel: 0=idle 1=resolving 2=active 3=name-not-found 4=hook-failed
+    volatile LONG  TrackedDriverCount; // kernel-written count of audited driver names
+    UCHAR          TrackedDrivers[MAX_TRACKED_DRIVERS][MAX_DRIVER_NAME]; // kernel-written, reader prints them
 } SYSCALL_LOG_BUFFER, *PSYSCALL_LOG_BUFFER;
 #pragma pack(pop)
 

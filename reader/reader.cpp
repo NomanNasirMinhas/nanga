@@ -854,6 +854,15 @@ ULONG g_Map_NtCreateNamedPipe = 0, g_Map_NtCreateWaitPort = 0, g_Map_NtReplyWait
 // System / debug / hard error / symlink / job / txn
 ULONG g_Map_NtSetSysInfo = 0, g_Map_NtSysDebugCtl = 0, g_Map_NtRaiseHardErr = 0;
 ULONG g_Map_NtCreateSymLink = 0, g_Map_NtAssignJob = 0, g_Map_NtCreateTxn = 0;
+// Driver-audit round: file / registry / event / directory syscalls
+ULONG g_Map_NtOpenFile = 0, g_Map_NtCreateFile = 0, g_Map_NtReadFile = 0, g_Map_NtWriteFile = 0;
+ULONG g_Map_NtDevIoCtlFile = 0, g_Map_NtFsCtlFile = 0;
+ULONG g_Map_NtQueryInfoFile = 0, g_Map_NtSetInfoFile = 0;
+ULONG g_Map_NtOpenKey = 0, g_Map_NtCreateKey = 0;
+ULONG g_Map_NtQueryValueKey = 0, g_Map_NtSetValueKey = 0;
+ULONG g_Map_NtDeleteValueKey = 0, g_Map_NtDeleteKey = 0;
+ULONG g_Map_NtUnloadDrv = 0, g_Map_NtCreateEvent = 0, g_Map_NtOpenEvent = 0, g_Map_NtSetEvent = 0;
+ULONG g_Map_NtOpenDirObj = 0;
 
 BOOL WINAPI CtrlHandler(DWORD fdwCtrlType) {
     if (fdwCtrlType == CTRL_C_EVENT || fdwCtrlType == CTRL_CLOSE_EVENT) {
@@ -1527,6 +1536,17 @@ void InitializeSSNMap() {
     g_Map_NtCreateSymLink = GetUserModeSSN("NtCreateSymbolicLinkObject");
     g_Map_NtAssignJob = GetUserModeSSN("NtAssignProcessToJobObject");
     g_Map_NtCreateTxn = GetUserModeSSN("NtCreateTransaction");
+    // Driver-audit round
+    g_Map_NtOpenFile = GetUserModeSSN("NtOpenFile"); g_Map_NtCreateFile = GetUserModeSSN("NtCreateFile");
+    g_Map_NtReadFile = GetUserModeSSN("NtReadFile"); g_Map_NtWriteFile = GetUserModeSSN("NtWriteFile");
+    g_Map_NtDevIoCtlFile = GetUserModeSSN("NtDeviceIoControlFile"); g_Map_NtFsCtlFile = GetUserModeSSN("NtFsControlFile");
+    g_Map_NtQueryInfoFile = GetUserModeSSN("NtQueryInformationFile"); g_Map_NtSetInfoFile = GetUserModeSSN("NtSetInformationFile");
+    g_Map_NtOpenKey = GetUserModeSSN("NtOpenKey"); g_Map_NtCreateKey = GetUserModeSSN("NtCreateKey");
+    g_Map_NtQueryValueKey = GetUserModeSSN("NtQueryValueKey"); g_Map_NtSetValueKey = GetUserModeSSN("NtSetValueKey");
+    g_Map_NtDeleteValueKey = GetUserModeSSN("NtDeleteValueKey"); g_Map_NtDeleteKey = GetUserModeSSN("NtDeleteKey");
+    g_Map_NtUnloadDrv = GetUserModeSSN("NtUnloadDriver");
+    g_Map_NtCreateEvent = GetUserModeSSN("NtCreateEvent"); g_Map_NtOpenEvent = GetUserModeSSN("NtOpenEvent");
+    g_Map_NtSetEvent = GetUserModeSSN("NtSetEvent"); g_Map_NtOpenDirObj = GetUserModeSSN("NtOpenDirectoryObject");
 }
 
 const char* GetApiName(ULONG ssn) {
@@ -1571,6 +1591,17 @@ const char* GetApiName(ULONG ssn) {
     if (ssn == g_Map_NtCreateSymLink) return "NtCreateSymbolicLinkObject";
     if (ssn == g_Map_NtAssignJob) return "NtAssignProcessToJobObject";
     if (ssn == g_Map_NtCreateTxn) return "NtCreateTransaction";
+    // Driver-audit round
+    if (ssn == g_Map_NtOpenFile) return "NtOpenFile"; if (ssn == g_Map_NtCreateFile) return "NtCreateFile";
+    if (ssn == g_Map_NtReadFile) return "NtReadFile"; if (ssn == g_Map_NtWriteFile) return "NtWriteFile";
+    if (ssn == g_Map_NtDevIoCtlFile) return "NtDeviceIoControlFile"; if (ssn == g_Map_NtFsCtlFile) return "NtFsControlFile";
+    if (ssn == g_Map_NtQueryInfoFile) return "NtQueryInformationFile"; if (ssn == g_Map_NtSetInfoFile) return "NtSetInformationFile";
+    if (ssn == g_Map_NtOpenKey) return "NtOpenKey"; if (ssn == g_Map_NtCreateKey) return "NtCreateKey";
+    if (ssn == g_Map_NtQueryValueKey) return "NtQueryValueKey"; if (ssn == g_Map_NtSetValueKey) return "NtSetValueKey";
+    if (ssn == g_Map_NtDeleteValueKey) return "NtDeleteValueKey"; if (ssn == g_Map_NtDeleteKey) return "NtDeleteKey";
+    if (ssn == g_Map_NtUnloadDrv) return "NtUnloadDriver";
+    if (ssn == g_Map_NtCreateEvent) return "NtCreateEvent"; if (ssn == g_Map_NtOpenEvent) return "NtOpenEvent";
+    if (ssn == g_Map_NtSetEvent) return "NtSetEvent"; if (ssn == g_Map_NtOpenDirObj) return "NtOpenDirectoryObject";
     return "Unknown_Syscall";
 }
 
@@ -1892,6 +1923,21 @@ static const char* DecodeSysInfoClass(ULONG c) {
     }
 }
 
+// IRP major-function codes used by the driver-audit dispatch wrapper
+// (SSN_DRIVER_IRP / DriverIoctl Param6).
+static const char* DecodeIrpMajor(ULONG m) {
+    switch (m) {
+        case 0x00: return "IRP_MJ_CREATE";
+        case 0x02: return "IRP_MJ_CLOSE";
+        case 0x09: return "IRP_MJ_CLEANUP";
+        case 0x03: return "IRP_MJ_READ";
+        case 0x04: return "IRP_MJ_WRITE";
+        case 0x0E: return "IRP_MJ_DEVICE_CONTROL";
+        case 0x0F: return "IRP_MJ_INTERNAL_DEVICE_CONTROL";
+        default: { static thread_local char b[32]; sprintf(b, "IRP_MJ[%u]", m); return b; }
+    }
+}
+
 // PARAM_MAP equivalent — event name -> ordered argument names matching the
 // kernel's hook signature (Param1..ParamN are the i'th argument).
 static const std::unordered_map<std::string, std::vector<const char*>> g_ParamNames = {
@@ -1984,6 +2030,28 @@ static const std::unordered_map<std::string, std::vector<const char*>> g_ParamNa
     {"NtCreateSymbolicLinkObject",{"LinkHandle", "DesiredAccess"}},
     {"NtAssignProcessToJobObject",{"JobHandle", "ProcessHandle"}},
     {"NtCreateTransaction",       {"TransactionHandle", "DesiredAccess", "TmHandle", "CreateOptions", "IsolationLevel", "IsolationFlags"}},
+    // DRIVER family — behavioral monitoring of the audited kernel driver
+    // (driver_audit.c dispatch wrapper / worker).
+    {"DriverInfo",    {"ImageBase", "ImageSize", "DriverObject", "DeviceCount"}},
+    {"DriverIoctl",   {"IoControlCode", "InputBufferLength", "OutputBufferLength", "ReturnedLength", "RequestorPid", "MajorFunction"}},
+    {"DriverIrp",     {"MajorFunction", "Length", "_skip", "_skip", "RequestorPid"}},
+    {"DriverLoad",    {"ImageBase", "ImageSize"}},
+    {"DriverUnload",  {}},
+    // New SSDT hooks (driver-audit round). Layouts mirror the kernel-side
+    // fills in driver_audit.c; handles surface via DataPayload (StampHandleName)
+    // and Returns.TargetHandle instead of positional params.
+    {"NtOpenFile",                {"DesiredAccess", "ShareAccess", "OpenOptions"}},
+    {"NtOpenKey",                 {"DesiredAccess"}},
+    {"NtCreateKey",               {"DesiredAccess", "CreateOptions", "Disposition"}},
+    {"NtQueryValueKey",           {"KeyValueInformationClass", "Length"}},
+    {"NtSetValueKey",             {"Type", "DataSize"}},
+    {"NtQueryInformationFile",    {"FileInformationClass", "Length"}},
+    {"NtCreateEvent",             {"EventType", "InitialState"}},
+    {"NtOpenEvent",               {"DesiredAccess"}},
+    {"NtOpenDirectoryObject",     {"DesiredAccess"}},
+    {"NtSetEvent",                {"EventHandle"}},
+    {"NtDeleteValueKey",          {"KeyHandle"}},
+    {"NtDeleteKey",               {"KeyHandle"}},
 };
 
 // Pick a decoder for a given (event, field) and return the decoded string.
@@ -2016,6 +2084,7 @@ static std::string DecodeField(const std::string& event, const std::string& fiel
     if (field == "SystemInformationClass")  return DecodeSysInfoClass((ULONG)val);
     if (field == "FileInformationClass")    return DecodeFileInfoClass((ULONG)val);
     if (field == "IoControlCode")           return DecodeIoctl(val);
+    if (field == "MajorFunction")           return DecodeIrpMajor((ULONG)val);
     if (field == "ExitStatus" || field == "ResultStatus") return DecodeNtStatus(val);
     // Network helpers
     if (field == "Protocol") {
@@ -2499,7 +2568,8 @@ void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
     // Bit 31 of the SSN field is set by the driver when the user-mode RIP
     // is outside ntdll.dll (indicating a direct/indirect syscall invocation).
     BOOL isDirectSyscall = (e->SSN & SSN_FLAG_DIRECT_SYSCALL) != 0;
-    ULONG rawSSN = e->SSN & ~SSN_FLAG_DIRECT_SYSCALL;
+    BOOL isDriverOrigin = (e->SSN & SSN_FLAG_DRIVER_ORIGIN) != 0;
+    ULONG rawSSN = e->SSN & ~(SSN_FLAG_DIRECT_SYSCALL | SSN_FLAG_DRIVER_ORIGIN);
     // Replace e->SSN with the masked version for all downstream logic.
     // The original e->SSN (with flag) is still available if needed.
     ULONG savedSSN = e->SSN;
@@ -2825,6 +2895,45 @@ void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
             }
         }
     }
+    else if (e->SSN >= SSN_DRIVER_MIN && e->SSN <= SSN_DRIVER_MAX) {
+        category = "DRIVER";
+        switch (e->SSN) {
+            case SSN_DRIVER_INFO:   eventName = "DriverInfo";   break;
+            case SSN_DRIVER_IOCTL:  eventName = "DriverIoctl";  break;
+            case SSN_DRIVER_IRP:    eventName = "DriverIrp";    break;
+            case SSN_DRIVER_API:    eventName = "DriverApi";    break;
+            case SSN_DRIVER_LOAD:   eventName = "DriverLoad";   break;
+            case SSN_DRIVER_UNLOAD: eventName = "DriverUnload"; break;
+            default:                eventName = "DriverEvent"; break;
+        }
+        // DriverApi ships the hooked kernel API name in the payload as
+        // "Api" (or "Api|object-name"). Use it as the event name so rows
+        // group per-API in the JSONL / viewer.
+        if (e->SSN == SSN_DRIVER_API && e->DataPayload[0] != 0) {
+            static thread_local char apiBuf[MAX_PAYLOAD];
+            strncpy(apiBuf, (const char*)e->DataPayload, MAX_PAYLOAD - 1);
+            apiBuf[MAX_PAYLOAD - 1] = 0;
+            char* bar = strchr(apiBuf, '|');
+            if (bar) *bar = 0;
+            eventName = apiBuf;
+        }
+        if (doConsole) {
+            printf("[DRIVER]   %s | TID:%lu | %s\n", callerLabel.c_str(), e->ThreadId, eventName);
+            if (!parentLabel.empty()) printf("  ├─ parent: %s\n", parentLabel.c_str());
+            if (e->SSN == SSN_DRIVER_IOCTL) {
+                printf("  ├─ ioctl: %s\n", DecodeIoctl(e->Param1).c_str());
+                printf("  └─ in:%llu out:%llu ret:%llu requestor:%llu\n\n",
+                    (unsigned long long)e->Param2, (unsigned long long)e->Param3,
+                    (unsigned long long)e->Param4, (unsigned long long)e->Param5);
+            } else if (e->SSN == SSN_DRIVER_IRP) {
+                printf("  └─ %s len:%llu requestor:%llu\n\n",
+                    DecodeIrpMajor((ULONG)e->Param1), (unsigned long long)e->Param2,
+                    (unsigned long long)e->Param5);
+            } else {
+                printf("  └─ ret: %s\n\n", statusName.c_str());
+            }
+        }
+    }
     else if (e->SSN != 0) {
         category = "KERNEL"; eventName = GetApiName(e->SSN);
         std::string params = DecodeParams(*e, eventName);
@@ -2913,6 +3022,9 @@ void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
         // Include direct_syscall flag if set
         std::string directFrag;
         if (isDirectSyscall) directFrag = ",\"direct_syscall\":true";
+        // driver_origin: the call was made from the audited kernel driver's
+        // image (SSN bit 30, set by driver_audit.c's stack-scan attribution).
+        if (isDriverOrigin) directFrag += ",\"driver_origin\":true";
 
         // Emit captured written bytes as hex (WrittenData from kernel).
         std::string writtenDataFrag;
@@ -3087,7 +3199,7 @@ static DWORD WINAPI DrainThread(LPVOID lpParam) {
                         g_procImages[e->TargetProcessId] = ImageBytesToString(e->TargetImageName);
                     LeaveCriticalSection(&g_ProcImagesLock);
                 }
-                ULONG rawSSN = e->SSN & ~SSN_FLAG_DIRECT_SYSCALL;
+                ULONG rawSSN = e->SSN & ~(SSN_FLAG_DIRECT_SYSCALL | SSN_FLAG_DRIVER_ORIGIN);
                 if (g_Map_NtWriteVM && rawSSN == g_Map_NtWriteVM &&
                     e->TargetProcessId && e->TargetProcessId != e->ProcessId) {
                     ULONG64 sz = e->Returns.NumberOfBytesWritten
@@ -3125,6 +3237,12 @@ static void PrintUsage() {
     printf("  reader.exe [options] --edr\n");
     printf("      EDR mode: capture every PID system-wide (no target filter).\n");
     printf("      Output goes to C:\\NangaData\\EDR-<TIMESTAMP>\\.\n");
+    printf("  -D, --driver <name.sys>\n");
+    printf("      Audit a loaded kernel driver by name (e.g. evil.sys): capture\n");
+    printf("      the IOCTLs / IRPs its devices receive and every kernel API /\n");
+    printf("      Zw* call it makes (\"DRIVER\" category in the JSONL). Can be used\n");
+    printf("      alone or combined with <TARGET_PID> / -s. Without -D, a run\n");
+    printf("      with a target auto-audits any driver the target loads.\n");
     printf("  -v, --verbose      Enable verbose console output (event log, banners).\n");
     printf("  -l, --low-layers   Enable IP Packet and MAC Ethernet monitoring\n");
     printf("                     (high volume; disabled by default).\n");
@@ -3182,6 +3300,7 @@ int main(int argc, char* argv[]) {
     BOOL spawnMode = FALSE;
     ULONG targetPid = 0;
     std::string spawnCmdLine;
+    std::string driverName;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
@@ -3196,6 +3315,16 @@ int main(int argc, char* argv[]) {
             g_UserInjection = TRUE;
         } else if (strcmp(argv[i], "--edr") == 0 || strcmp(argv[i], "-E") == 0) {
             g_EdrMode = TRUE;
+        } else if (strcmp(argv[i], "-D") == 0 || strcmp(argv[i], "--driver") == 0) {
+            // Audited driver: explicit by name (mode 1) or auto-discovered
+            // when combined with -s/<PID> (mode 2). Must be parsed before
+            // the greedy -s branch, which consumes all remaining args.
+            if (i + 1 >= argc) {
+                printf("[!] --driver requires a driver name (e.g. evil.sys).\n");
+                return 1;
+            }
+            driverName = argv[i + 1];
+            i++;
         } else if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--spawn") == 0) {
             // Everything after -s is the command line for the new process.
             spawnMode = TRUE;
@@ -3215,7 +3344,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    if (!spawnMode && !g_EdrMode && targetPid == 0) { PrintUsage(); return 1; }
+    if (driverName.empty() && !spawnMode && !g_EdrMode && targetPid == 0) { PrintUsage(); return 1; }
     if (spawnMode && spawnCmdLine.empty()) { printf("[!] -s requires a command.\n"); PrintUsage(); return 1; }
     if (g_EdrMode && (spawnMode || targetPid != 0)) {
         printf("[!] --edr is mutually exclusive with <PID> and -s/--spawn.\n");
@@ -3347,19 +3476,35 @@ int main(int argc, char* argv[]) {
         } else {
             std::string procName = FetchImageFromOs(targetPid);
             if (procName.empty() && spawnMode) procName = BasenameFromCmdline(spawnCmdLine);
+            if (procName.empty() && !driverName.empty()) procName = driverName;
             if (procName.empty()) procName = "unknown";
             procName = SanitizeForPath(procName);
 
-            snprintf(runDir, sizeof(runDir), "%s\\%u-%s",
-                     root, targetPid, procName.c_str());
-            CreateDirectoryA(runDir, NULL);
-            g_DumpDir = runDir;
+            // Driver-only runs (--driver without <PID>/-s) have no target
+            // process — name the output dir after the audited driver.
+            if (targetPid == 0 && !driverName.empty()) {
+                snprintf(runDir, sizeof(runDir), "%s\\driver-%s",
+                         root, procName.c_str());
+                CreateDirectoryA(runDir, NULL);
+                g_DumpDir = runDir;
 
-            snprintf(filename, sizeof(filename),
-                     "%s\\%u_%04d%02d%02d_%02d%02d%02d.jsonl",
-                     runDir, targetPid,
-                     st.wYear, st.wMonth, st.wDay,
-                     st.wHour, st.wMinute, st.wSecond);
+                snprintf(filename, sizeof(filename),
+                         "%s\\driver_%04d%02d%02d_%02d%02d%02d.jsonl",
+                         runDir,
+                         st.wYear, st.wMonth, st.wDay,
+                         st.wHour, st.wMinute, st.wSecond);
+            } else {
+                snprintf(runDir, sizeof(runDir), "%s\\%u-%s",
+                         root, targetPid, procName.c_str());
+                CreateDirectoryA(runDir, NULL);
+                g_DumpDir = runDir;
+
+                snprintf(filename, sizeof(filename),
+                         "%s\\%u_%04d%02d%02d_%02d%02d%02d.jsonl",
+                         runDir, targetPid,
+                         st.wYear, st.wMonth, st.wDay,
+                         st.wHour, st.wMinute, st.wSecond);
+            }
         }
     }
     g_JsonFile = fopen(filename, "w");
@@ -3434,6 +3579,32 @@ int main(int argc, char* argv[]) {
             if (idx < MAX_TRACKED_PIDS) buf->TrackedPids[idx] = targetPid;
             else InterlockedDecrement(&buf->PidCount);
         }
+    }
+
+    // Driver-audit handshake. Reset any state left by a previous reader run
+    // (the driver stays loaded across runs), publish the requested target +
+    // mode, then bump the sequence number so the kernel worker notices —
+    // it polls DriverTrackSeq on its 1s tick. Mode 1 = explicit
+    // --driver <name>; mode 2 = auto (any driver loaded by a tracked PID).
+    InterlockedExchange(&buf->DriverAuditStatus, 0);
+    InterlockedExchange(&buf->DriverTrackMode, 0);
+    MemoryBarrier();
+    ZeroMemory((PVOID)buf->TrackedDriverName, MAX_DRIVER_NAME);
+    LONG driverTrackMode = 0;
+    if (!driverName.empty()) driverTrackMode = 1;
+    else if (!g_EdrMode && (spawnMode || targetPid != 0)) driverTrackMode = 2;
+    if (!driverName.empty()) {
+        size_t dn = driverName.size();
+        if (dn > MAX_DRIVER_NAME - 1) dn = MAX_DRIVER_NAME - 1;
+        memcpy((PVOID)buf->TrackedDriverName, driverName.c_str(), dn);
+        buf->TrackedDriverName[dn] = 0;
+    }
+    if (driverTrackMode) {
+        InterlockedExchange(&buf->DriverTrackMode, driverTrackMode);
+        InterlockedIncrement(&buf->DriverTrackSeq);
+        printf("[+] Driver audit: mode=%s target=%s\n",
+               driverTrackMode == 1 ? "explicit" : "auto (drivers loaded by tracked PIDs)",
+               driverName.empty() ? "<any>" : driverName.c_str());
     }
 
     // Auto-track the DNS Client service PID.  DNS queries on Windows are
@@ -3533,6 +3704,31 @@ int main(int argc, char* argv[]) {
         if (buf->PidCount == 0) {
             printf("[!] Driver stopped, exiting gracefully...\n");
             break;
+        }
+
+        // Driver-audit status polling (console only — events reach the JSONL
+        // through the ring regardless). The kernel worker updates
+        // DriverAuditStatus on its 1s tick; print transitions once.
+        {
+            static LONG lastDaStatus = -1;
+            LONG daStatus = buf->DriverAuditStatus;
+            if (daStatus != lastDaStatus) {
+                lastDaStatus = daStatus;
+                switch (daStatus) {
+                    case 0: printf("[i] Driver audit: idle\n"); break;
+                    case 1: printf("[i] Driver audit: resolving target...\n"); break;
+                    case 2:
+                        printf("[+] Driver audit: ACTIVE\n");
+                        for (LONG di = 0; di < buf->TrackedDriverCount && di < MAX_TRACKED_DRIVERS; di++) {
+                            if (buf->TrackedDrivers[di][0])
+                                printf("[+]   auditing: %s\n", buf->TrackedDrivers[di]);
+                        }
+                        break;
+                    case 3: printf("[!] Driver audit: driver name not found (check spelling / is it loaded?)\n"); break;
+                    case 4: printf("[!] Driver audit: hook installation failed\n"); break;
+                    default: printf("[i] Driver audit: status=%ld\n", daStatus); break;
+                }
+            }
         }
 
         // Snapshot the kernel's TrackedPids into our user-mode "ever-tracked"
@@ -3773,13 +3969,23 @@ int main(int argc, char* argv[]) {
                     if (trackedSnapshot.count(parentPid)) trackedSnapshot.insert(childPid);
                 }
 
+                // Driver-audit events (0xD0x family + driver-origin-tagged
+                // Zw calls) are stamped with the System PID (4), which never
+                // enters trackedSnapshot (pid > 4) — exempt them from both
+                // the tracked filter and the PID validation, same as the
+                // WFP no-PID callouts above.
+                ULONG recRawSSN = rec.SSN & ~(SSN_FLAG_DIRECT_SYSCALL | SSN_FLAG_DRIVER_ORIGIN);
+                BOOL isDriverAuditEvent =
+                    (recRawSSN >= SSN_DRIVER_MIN && recRawSSN <= SSN_DRIVER_MAX)
+                    || ((rec.SSN & SSN_FLAG_DRIVER_ORIGIN) != 0);
+
                 // PID filtering. EDR mode bypasses the tracked-snapshot
                 // filter entirely — every PID's events flow through to JSONL.
-                if (!g_EdrMode && !trackedSnapshot.count(rec.ProcessId)) continue;
+                if (!g_EdrMode && !trackedSnapshot.count(rec.ProcessId) && !isDriverAuditEvent) continue;
 
                 // PID/SSN validation (moved from live drain)
                 BOOL isWfpNoPid = (rec.SSN >= 0x4E09 && rec.SSN <= 0x4E0E);
-                BOOL isValidPid = isWfpNoPid
+                BOOL isValidPid = (isWfpNoPid || isDriverAuditEvent)
                     ? TRUE
                     : (rec.ProcessId > 0 && rec.ProcessId < 0x00010000);
                 BOOL isValidSSN = (rec.SSN != 0xFFFFFFFF && rec.SSN != 0xCCCCCCCC);

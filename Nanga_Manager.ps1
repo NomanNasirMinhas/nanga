@@ -113,7 +113,10 @@ if ($Command -in @("Build", "All")) {
     # callback we use to capture child-process command lines at create time).
     # Without it, the registration call returns STATUS_ACCESS_DENIED and
     # SSN 0x888 events carry no DataPayload.
-    $coreBuildCmd = 'cl.exe /W4 /kernel /D"_AMD64_" /I"C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\km" /I"C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\shared" driver.c hde64.c /link /DLL /SUBSYSTEM:NATIVE /DRIVER /INTEGRITYCHECK /ENTRY:"DriverEntry" /OUT:"driver.sys" /LIBPATH:"C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\km\x64" ntoskrnl.lib fwpkclnt.lib netio.lib ndis.lib'
+    # /SECTION:.ntramp,RWE marks the driver-audit inline-hook trampoline pool
+    # (g_DaTrampPool in driver_audit.c) as executable — .data is NX on x64,
+    # so without this the phase-2 detour wrappers bugcheck on execute.
+    $coreBuildCmd = 'cl.exe /W4 /kernel /D"_AMD64_" /I"C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\km" /I"C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0\shared" driver.c hde64.c /link /DLL /SUBSYSTEM:NATIVE /DRIVER /INTEGRITYCHECK /SECTION:.ntramp,RWE /ENTRY:"DriverEntry" /OUT:"driver.sys" /LIBPATH:"C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0\km\x64" ntoskrnl.lib fwpkclnt.lib netio.lib ndis.lib'
     Invoke-Expression $coreBuildCmd
 
     # Build Minifilter (Links FltMgr.lib)
@@ -299,7 +302,27 @@ public static class NangaSsn {
         @("NtRaiseHardError",                 "ZwRaiseHardError"),
         @("NtCreateSymbolicLinkObject",       "ZwCreateSymbolicLinkObject"),
         @("NtAssignProcessToJobObject",       "ZwAssignProcessToJobObject"),
-        @("NtCreateTransaction",              "ZwCreateTransaction")
+        @("NtCreateTransaction",              "ZwCreateTransaction"),
+        # --- Driver-audit round (volume-gated in driver_audit.c) ---
+        @("NtOpenFile",                       "ZwOpenFile"),
+        @("NtCreateFile",                     "ZwCreateFile"),
+        @("NtReadFile",                       "ZwReadFile"),
+        @("NtWriteFile",                      "ZwWriteFile"),
+        @("NtDevIoCtlFile",                   "ZwDeviceIoControlFile"),
+        @("NtFsCtlFile",                      "ZwFsControlFile"),
+        @("NtQueryInfoFile",                  "ZwQueryInformationFile"),
+        @("NtSetInfoFile",                    "ZwSetInformationFile"),
+        @("NtOpenKey",                        "ZwOpenKey"),
+        @("NtCreateKey",                      "ZwCreateKey"),
+        @("NtQueryValueKey",                  "ZwQueryValueKey"),
+        @("NtSetValueKey",                    "ZwSetValueKey"),
+        @("NtDeleteValueKey",                 "ZwDeleteValueKey"),
+        @("NtDeleteKey",                      "ZwDeleteKey"),
+        @("NtUnloadDrv",                      "ZwUnloadDriver"),
+        @("NtCreateEvent",                    "ZwCreateEvent"),
+        @("NtOpenEvent",                      "ZwOpenEvent"),
+        @("NtSetEvent",                       "ZwSetEvent"),
+        @("NtOpenDirObj",                     "ZwOpenDirectoryObject")
     )
 
     $regPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$CoreSvc\Parameters\Ssns"

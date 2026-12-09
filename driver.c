@@ -770,12 +770,19 @@ typedef LRESULT  (*NtUserMessageCall_t)(HWND, UINT, WPARAM, LPARAM, ULONG_PTR, U
         logBuf->Entries[index].ThreadId = (ULONG)(ULONG_PTR)PsGetCurrentThreadId(); \
         ResolvePidInfo(logBuf->Entries[index].ProcessId, &logBuf->Entries[index].ParentProcessId, logBuf->Entries[index].ImageName);
 
-#define LOG_EVENT_END(SsnId) \
+// Extra SSN flag bits computed at commit time (driver_audit.c: origin flag
+// for kernel Zw callers resolved to the audited driver's image). Declared
+// here because hooks above the driver_audit.c include expand this.
+ULONG DaComputeOriginFlags(VOID);
+
+#define LOG_EVENT_END_EX(SsnId, ExtraFlags) \
         logBuf->Entries[index].Returns.ResultStatus = (ULONG64)status; \
-        { ULONG _ssn_flags = (SsnId); if (IsDirectSyscall()) _ssn_flags |= SSN_FLAG_DIRECT_SYSCALL; \
+        { ULONG _ssn_flags = (ULONG)((SsnId) | (ExtraFlags)); if (IsDirectSyscall()) _ssn_flags |= SSN_FLAG_DIRECT_SYSCALL; \
         MemoryBarrier(); \
         logBuf->Entries[index].SSN = _ssn_flags; } \
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
+
+#define LOG_EVENT_END(SsnId) LOG_EVENT_END_EX(SsnId, DaComputeOriginFlags())
 
 #define LOG_CB_START_STATUS \
     if (!g_RingBuffer) return STATUS_SUCCESS; \
@@ -1541,9 +1548,22 @@ NTSTATUS HookedNtGetCtx(HANDLE ThreadHandle, PVOID Context) {
     return status;
 }
 
+// ============================================================================
+// driver_audit.c — behavioral monitoring of a loaded target kernel driver
+// (IOCTLs received, IRPs, Zw calls, inline-hooked kernel APIs). Unity-included
+// so everything stays static and the build's source list is unchanged. It
+// must sit after the LOG macros / SSDT engine (it uses them) and before the
+// hooks below (they reference DaComputeOriginFlags via LOG_EVENT_END and
+// HookedNtLoadDrv calls DaOnLoadDriverRequest).
+// ============================================================================
+#include "driver_audit.c"
+
 // NTSTATUS NtLoadDriver(PUNICODE_STRING)
 NTSTATUS HookedNtLoadDrv(PUNICODE_STRING DriverServiceName) {
     NTSTATUS status = ((NtLoadDriver_t)g_OrigAddr_NtLoadDrv)(DriverServiceName);
+    // Driver-audit auto-select: queue the service key for resolution when the
+    // loader is a tracked PID (mode 2). No-op otherwise.
+    DaOnLoadDriverRequest(DriverServiceName);
     LOG_EVENT_START
     logBuf->Entries[index].Param1 = (ULONG64)DriverServiceName;
     CopyStringSafe(logBuf->Entries[index].DataPayload, DriverServiceName);
@@ -3749,6 +3769,11 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject) {
         g_WfpRetryThread = NULL;
     }
     UnregisterWfp();
+    // Driver-audit teardown BEFORE any SSDT hook is removed: the worker
+    // queries the module list through the saved original
+    // NtQuerySystemInformation, and the inline trampolines live in our
+    // image. This also restores dispatch-table entries and inline patches.
+    DriverAuditShutdown();
     CmUnRegisterCallback(g_RegCookie);
     PsSetCreateProcessNotifyRoutineEx(ProcessNotify, TRUE);
     PsRemoveCreateThreadNotifyRoutine(ThreadNotify);
@@ -3774,6 +3799,17 @@ VOID DriverUnload(PDRIVER_OBJECT DriverObject) {
         REMOVE_HOOK(NtSetSysInfo) REMOVE_HOOK(NtSysDebugCtl)
         REMOVE_HOOK(NtRaiseHardErr) REMOVE_HOOK(NtCreateSymLink)
         REMOVE_HOOK(NtAssignJob) REMOVE_HOOK(NtCreateTxn)
+        // Driver-audit round: file / registry / event / directory hooks.
+        REMOVE_HOOK(NtOpenFile) REMOVE_HOOK(NtCreateFile)
+        REMOVE_HOOK(NtReadFile) REMOVE_HOOK(NtWriteFile)
+        REMOVE_HOOK(NtDevIoCtlFile) REMOVE_HOOK(NtFsCtlFile)
+        REMOVE_HOOK(NtQueryInfoFile) REMOVE_HOOK(NtSetInfoFile)
+        REMOVE_HOOK(NtOpenKey) REMOVE_HOOK(NtCreateKey)
+        REMOVE_HOOK(NtQueryValueKey) REMOVE_HOOK(NtSetValueKey)
+        REMOVE_HOOK(NtDeleteValueKey) REMOVE_HOOK(NtDeleteKey)
+        REMOVE_HOOK(NtUnloadDrv) REMOVE_HOOK(NtCreateEvent)
+        REMOVE_HOOK(NtOpenEvent) REMOVE_HOOK(NtSetEvent)
+        REMOVE_HOOK(NtOpenDirObj)
     }
 #if defined(NANGA_ENABLE_WIN32K_HOOKS)
     // Remove Win32k SSDT hooks
@@ -3928,6 +3964,29 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         INSTALL_HOOK_UM(NtCreateSymLink,      L"ZwCreateSymbolicLinkObject", "NtCreateSymbolicLinkObject")
         INSTALL_HOOK_UM(NtAssignJob,          L"ZwAssignProcessToJobObject", "NtAssignProcessToJobObject")
         INSTALL_HOOK_UM(NtCreateTxn,          L"ZwCreateTransaction",        "NtCreateTransaction")
+        // Driver-audit round: file / registry / event / directory hooks.
+        // These fire system-wide at very high rates, so every body carries a
+        // hard volume gate (driver-origin or tracked PID) before logging —
+        // see driver_audit.c.
+        INSTALL_HOOK(NtOpenFile,        L"ZwOpenFile")
+        INSTALL_HOOK(NtCreateFile,      L"ZwCreateFile")
+        INSTALL_HOOK(NtReadFile,        L"ZwReadFile")
+        INSTALL_HOOK(NtWriteFile,       L"ZwWriteFile")
+        INSTALL_HOOK(NtDevIoCtlFile,    L"ZwDeviceIoControlFile")
+        INSTALL_HOOK(NtFsCtlFile,       L"ZwFsControlFile")
+        INSTALL_HOOK(NtQueryInfoFile,   L"ZwQueryInformationFile")
+        INSTALL_HOOK(NtSetInfoFile,     L"ZwSetInformationFile")
+        INSTALL_HOOK(NtOpenKey,         L"ZwOpenKey")
+        INSTALL_HOOK(NtCreateKey,       L"ZwCreateKey")
+        INSTALL_HOOK(NtQueryValueKey,   L"ZwQueryValueKey")
+        INSTALL_HOOK(NtSetValueKey,     L"ZwSetValueKey")
+        INSTALL_HOOK(NtDeleteValueKey,  L"ZwDeleteValueKey")
+        INSTALL_HOOK(NtDeleteKey,       L"ZwDeleteKey")
+        INSTALL_HOOK(NtUnloadDrv,       L"ZwUnloadDriver")
+        INSTALL_HOOK(NtCreateEvent,     L"ZwCreateEvent")
+        INSTALL_HOOK(NtOpenEvent,       L"ZwOpenEvent")
+        INSTALL_HOOK(NtSetEvent,        L"ZwSetEvent")
+        INSTALL_HOOK(NtOpenDirObj,      L"ZwOpenDirectoryObject")
 #if defined(NANGA_ENABLE_WIN32K_HOOKS)
         // Win32k SSDT hooks (GUI injection detection). Deferred if no GUI process exists yet.
         g_Win32kSSDT = LocateWin32kSSDT();
@@ -3944,6 +4003,13 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         if (NT_SUCCESS(ts)) ZwClose(hWin32kThread);
     }
 #endif
+    // Driver-audit worker (target resolution, unload detection, inline-hook
+    // install). Must run AFTER the INSTALL_HOOK block above: the worker
+    // queries the module list through the saved original
+    // NtQuerySystemInformation.
+    NTSTATUS da = DriverAuditInit();
+    if (!NT_SUCCESS(da)) DbgPrint("[SyscallLogger] driver-audit init failed 0x%08X\n", da);
+
     // Network monitoring is best-effort — if BFE isn't ready yet (boot
     // ordering) we spawn a retry thread so WFP callouts register once
     // BFE comes online. The SSDT/registry sensor works immediately.
