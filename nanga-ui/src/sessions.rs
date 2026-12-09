@@ -99,17 +99,17 @@ pub fn list_sessions() -> Vec<SessionListItem> {
             .unwrap_or(0);
         let total_events = sum
             .as_ref()
-            .and_then(|v| v.pointer("/stats/total_events"))
+            .and_then(|v| v.get("total_events").or_else(|| v.pointer("/stats/total_events")))
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         let process_count = sum
             .as_ref()
-            .and_then(|v| v.pointer("/stats/processes"))
+            .and_then(|v| v.get("process_count").or_else(|| v.pointer("/stats/processes")))
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
         let alert_count = sum
             .as_ref()
-            .and_then(|v| v.pointer("/stats/alerts"))
+            .and_then(|v| v.get("alert_count").or_else(|| v.pointer("/stats/alerts")))
             .and_then(|v| v.as_i64())
             .unwrap_or(0);
 
@@ -153,7 +153,11 @@ pub fn load_session_bundle(run_dir: &str) -> Result<Value, String> {
     }
 
     let mut dumps = Vec::new();
-    if let Some(arr) = summary.get("dumped_artifacts").and_then(|v| v.as_array()) {
+    if let Some(arr) = summary
+        .pointer("/artifact_diff/dumped_artifacts")
+        .or_else(|| summary.get("dumped_artifacts"))
+        .and_then(|v| v.as_array())
+    {
         dumps = arr.clone();
     } else if let Ok(rd) = fs::read_dir(dir) {
         for e in rd.flatten() {

@@ -321,7 +321,8 @@ function renderSessionExplorer(b) {
   const sum = b.summary || {};
   const verdict = sum.verdict || "UNANALYZED";
   const score = sum.risk_score ?? 0;
-  const stats = sum.stats || {};
+  const totalEvents = sum.total_events ?? sum.stats?.total_events ?? 0;
+  const procCount = sum.process_count ?? sum.stats?.processes ?? (b.processes || []).length;
   const name = b.run_dir.split(/[\\/]/).pop();
 
   const vb = $("sess-verdict");
@@ -336,8 +337,8 @@ function renderSessionExplorer(b) {
 
   // Overview KPIs
   $("ov-kpis").innerHTML = [
-    ["Total Events", (stats.total_events || 0).toLocaleString()],
-    ["Processes", stats.processes || (b.processes || []).length],
+    ["Total Events", Number(totalEvents).toLocaleString()],
+    ["Processes", procCount],
     ["Alerts", (b.alerts || []).length],
     ["MITRE Hits", Object.keys(sum.mitre_attack || {}).length],
     ["HTTP/TLS Streams", (b.http_streams || []).length],
@@ -467,14 +468,31 @@ async function loadTimelinePage() {
   }
 }
 
+function mapOrArrEntries(v) {
+  if (!v) return [];
+  if (Array.isArray(v)) return v.map((item) => [item.path || item.key || item.driver || "", item]);
+  if (typeof v === "object") return Object.entries(v);
+  return [];
+}
+
 function renderDiffTab(diff) {
+  const d = diff && typeof diff === "object" ? diff : {};
+  const namedList = [];
+  if (d.named_objects && typeof d.named_objects === "object") {
+    for (const [kind, names] of Object.entries(d.named_objects)) {
+      if (Array.isArray(names)) {
+        names.forEach((n) => namedList.push(`[${kind}] ${n}`));
+      }
+    }
+  }
   const sections = [
-    ["Files Created", (diff.files_created || []).map((f) => `${f.path}  (pid=${f.pid} ${f.image})`)],
-    ["Files Written", (diff.files_written || []).map((f) => `${f.path}  [${f.bytes || 0} B, pid=${f.pid}]`)],
-    ["Files Deleted / Snapshotted", (diff.files_deleted || []).map((f) => `${f.path}  (pid=${f.pid}${f.snapshot ? ", snap=" + f.snapshot : ""})`)],
-    ["Registry Values Set", (diff.registry_set || []).map((r) => `${r.key} = ${r.value || ""}  (pid=${r.pid})`)],
-    ["Registry Keys/Values Deleted", (diff.registry_deleted || []).map((r) => `${r.key}  (pid=${r.pid})`)],
-    ["Loaded Drivers", (diff.drivers_loaded || []).map((d) => `${d.driver}  (pid=${d.pid} ${d.image})`)],
+    ["Files Created", mapOrArrEntries(d.files_created).map(([k, f]) => `${k}  (pid=${f.pid ?? 0} ${f.image || ""}${f.count ? ", x" + f.count : ""})`)],
+    ["Files Written", mapOrArrEntries(d.files_written).map(([k, f]) => `${k}  [${f.bytes || 0} B, writes=${f.writes || 1}, pid=${f.pid ?? 0} ${f.image || ""}]`)],
+    ["Files Deleted / Snapshotted", mapOrArrEntries(d.files_deleted).map(([k, f]) => `${k}  (pid=${f.pid ?? 0} ${f.image || ""}${f.snapshot ? ", snap=" + f.snapshot : ""})`)],
+    ["Registry Values Set", mapOrArrEntries(d.registry_set).map(([k, r]) => `${k} = ${r.value || "(empty)"}  (pid=${r.pid ?? 0} ${r.image || ""})`)],
+    ["Registry Keys/Values Deleted", mapOrArrEntries(d.registry_deleted).map(([k, r]) => `${k}  (pid=${r.pid ?? 0} ${r.image || ""})`)],
+    ["Named Objects (Pipes / Mutants / Sections)", namedList],
+    ["Loaded Drivers", (Array.isArray(d.drivers_loaded) ? d.drivers_loaded : []).map((x) => `${x.driver || ""}  (pid=${x.pid ?? 0} ${x.image || ""})`)],
   ];
   $("diff-grid").innerHTML = sections.map(([title, items]) => `
     <div class="card">
