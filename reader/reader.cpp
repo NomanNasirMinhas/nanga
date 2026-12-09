@@ -23,6 +23,7 @@
 #include "nanga_detect.h"
 #include "nanga_pcapng.h"
 #include "nanga_procinfo.h"
+#include "nanga_ui_ipc.h"
 
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "tdh.lib")
@@ -36,6 +37,12 @@ static NangaBinWriter    g_BinWriter;
 static NangaDetector     g_Detector;
 static NangaPcapngWriter g_PcapWriter;
 static NangaProcEnricher g_ProcEnricher;
+static NangaUiChannel    g_UiChannel;
+static volatile LONG64   g_TotalDrainedEvents = 0;
+
+static void OnLiveDetectorAlert(const NangaAlert& a) {
+    g_UiChannel.SendAlert(a.timestamp, a.pid, a.targetPid, a.severity, a.rule, a.image, a.detail);
+}
 static BOOL     g_PcapEnabled     = TRUE;
 static BOOL     g_AutoAnalyze     = TRUE;
 static BOOL     g_CompressEnabled = TRUE;
@@ -626,7 +633,8 @@ static BOOL IsSafeToInject(DWORD pid, const std::string& imageHint) {
         "lsaiso.exe", "winlogon.exe", "fontdrvhost.exe", "dwm.exe",
         "sihost.exe", "logonui.exe", "memcompression", "registry", "system",
         "runtimebroker.exe", "searchindexer.exe",
-		"audiodg.exe", "wuauclt.exe", "reader.exe", "svchost.exe", "vm3dservice.exe", "vgauthservice.exe", "conhost.exe"
+        "audiodg.exe", "wuauclt.exe", "reader.exe", "svchost.exe", "vm3dservice.exe", "vgauthservice.exe", "conhost.exe",
+        "nanga-ui.exe", "msedgewebview2.exe"
     };
     for (const char* d : deny) {
         if (lc == d) return FALSE;
@@ -3382,6 +3390,7 @@ static DWORD WINAPI DrainThread(LPVOID lpParam) {
                     std::string childImg = ImageBytesToString(e.TargetImageName);
                     std::string cmdline((const char*)e.DataPayload);
                     g_ProcEnricher.RecordSpawnMetadata(childPid, declPpid, realPpid, spoofed, childImg, cmdline, wow);
+                    g_UiChannel.SendProcess(childPid, declPpid, childImg);
                     if (childPid > 4) {
                         SubmitDumpRequest(DUMP_ENRICH_PID, childPid, 0, 0, e.Timestamp.QuadPart, 0, childImg);
                     }
@@ -3405,6 +3414,7 @@ static DWORD WINAPI DrainThread(LPVOID lpParam) {
                     }
                 }
             }
+            InterlockedExchangeAdd64(&g_TotalDrainedEvents, (LONG64)batch.size());
 
             if (!newPidImages.empty()) {
                 EnterCriticalSection(&g_ProcImagesLock);
@@ -3466,6 +3476,9 @@ static void PrintUsage() {
     printf("  --no-compress                   Disable LZ4 block compression for .nbin archive\n");
     printf("  --no-pcap                       Disable PCAPNG export (capture.pcapng enabled by default)\n");
     printf("  --no-analyze                    Skip automatic post-capture nanga_analyze.py report\n");
+    printf("  --de-elevate                    Spawn -s target at Medium integrity (desktop shell token)\n");
+    printf("  --stop-event <Global\\Name>      Win32 named event to trigger graceful stop (GUI mode)\n");
+    printf("  --ui-pipe <\\\\.\\pipe\\Name>       Named pipe for NDJSON live telemetry (GUI mode)\n");
     printf("  -v, --verbose                   Enable verbose console output\n");
     printf("Output is written to C:\\NangaData\\<run>\\\n");
 }
@@ -3515,11 +3528,14 @@ int main(int argc, char* argv[]) {
     BOOL targetedKernelFilter = FALSE;
     BOOL dropNoisyQueries = FALSE;
     BOOL captureStacksAll = FALSE;
+    BOOL deElevateTarget = FALSE;
     ULONG categoryMask = NANGA_CAT_DEFAULT;
     std::vector<std::string> excludedImages;
     ULONG targetPid = 0;
     std::string spawnCmdLine;
     std::string driverName;
+    std::string stopEventName;
+    std::string uiPipeName;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
@@ -3546,6 +3562,12 @@ int main(int argc, char* argv[]) {
             g_PcapEnabled = FALSE;
         } else if (strcmp(argv[i], "--no-analyze") == 0) {
             g_AutoAnalyze = FALSE;
+        } else if (strcmp(argv[i], "--de-elevate") == 0) {
+            deElevateTarget = TRUE;
+        } else if (strcmp(argv[i], "--stop-event") == 0 && i + 1 < argc) {
+            stopEventName = argv[++i];
+        } else if (strcmp(argv[i], "--ui-pipe") == 0 && i + 1 < argc) {
+            uiPipeName = argv[++i];
         } else if (strcmp(argv[i], "--max-disk-mb") == 0 && i + 1 < argc) {
             g_MaxDiskMb = (uint64_t)_strtoui64(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--categories") == 0 && i + 1 < argc) {
@@ -3636,9 +3658,53 @@ int main(int argc, char* argv[]) {
         etwTiMode = FALSE;
     }
 
+    // Single-consumer guard: prevent two concurrent reader instances from corrupting
+    // the shared ring buffer cursors. Acquired after --etw-ti re-elevation check.
+    NangaAdminSecAttr adminSa;
+    adminSa.Init();
+    HANDLE hCaptureMutex = CreateMutexW(adminSa.pSd ? &adminSa.sa : NULL, TRUE, L"Global\\NangaActiveCapture");
+    if (hCaptureMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        printf("[!] Another Nanga capture session is already active.\n");
+        CloseHandle(hCaptureMutex);
+        return 2;
+    }
+
+    // Connect optional GUI telemetry pipe and open/create graceful stop event.
+    if (!uiPipeName.empty()) {
+        g_UiChannel.Connect(uiPipeName);
+    }
+    HANDLE hStopEvent = NULL;
+    if (!stopEventName.empty()) {
+        int wlen = MultiByteToWideChar(CP_ACP, 0, stopEventName.c_str(), -1, NULL, 0);
+        if (wlen > 0) {
+            std::vector<wchar_t> wname(wlen);
+            MultiByteToWideChar(CP_ACP, 0, stopEventName.c_str(), -1, wname.data(), wlen);
+            hStopEvent = CreateEventW(adminSa.pSd ? &adminSa.sa : NULL, TRUE, FALSE, wname.data());
+        }
+    }
+
+    // Automatically exclude Nanga GUI / WebView2 processes when launched from UI
+    // so EDR mode doesn't create a self-monitoring feedback storm.
+    if (!uiPipeName.empty()) {
+        auto addExcl = [&](const char* nm) {
+            if (excludedImages.size() >= MAX_EXCLUDED_IMAGES) return;
+            for (const auto& x : excludedImages) { if (_stricmp(x.c_str(), nm) == 0) return; }
+            excludedImages.push_back(nm);
+        };
+        addExcl("nanga-ui.exe");
+        addExcl("msedgewebview2");
+    }
+
     // Map the kernel's shared ring buffer first — independent of target PID.
     HANDLE hSection = OpenFileMapping(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, L"Global\\SyscallLog");
-    if (!hSection) { printf("[!] Log section not found. Load Core Driver first.\n"); return 1; }
+    if (!hSection) {
+        printf("[!] Log section not found. Load Core Driver first.\n");
+        g_UiChannel.SendPhase("ERROR", "", "Core Driver (Nanga_Core) is not running.");
+        g_UiChannel.Close();
+        if (hStopEvent) CloseHandle(hStopEvent);
+        if (hCaptureMutex) { ReleaseMutex(hCaptureMutex); CloseHandle(hCaptureMutex); }
+        return 1;
+    }
 
     PSYSCALL_LOG_BUFFER buf = (PSYSCALL_LOG_BUFFER)MapViewOfFile(hSection, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0);
     if (!buf) { printf("[!] MapViewOfFile failed\n"); CloseHandle(hSection); return 1; }
@@ -3687,16 +3753,30 @@ int main(int argc, char* argv[]) {
     // way the very first syscall (image-load init) is captured.
     PROCESS_INFORMATION pi = { 0 };
     if (spawnMode) {
-        STARTUPINFOA si = { 0 };
-        si.cb = sizeof(si);
-        std::vector<char> cmdBuf(spawnCmdLine.begin(), spawnCmdLine.end());
-        cmdBuf.push_back('\0');
-        // Give the child its own console window so console-mode test apps
-        // (printf, scanf, getchar) don't silently fault when the reader's
-        // own stdin/stdout aren't suitable for inheritance.
-        if (!CreateProcessA(NULL, cmdBuf.data(), NULL, NULL, FALSE,
-                            CREATE_SUSPENDED | CREATE_NEW_CONSOLE, NULL, NULL, &si, &pi)) {
+        BOOL spawnedOk = FALSE;
+        if (deElevateTarget) {
+            spawnedOk = SpawnMediumIntegritySuspended(spawnCmdLine, &pi);
+            if (spawnedOk) {
+                printf("[+] Spawned target at Medium integrity (de-elevated)\n");
+                g_UiChannel.SendLog("Spawned target at Medium integrity (de-elevated)");
+            } else {
+                printf("[!] De-elevate spawn failed (err %lu); falling back to standard CreateProcess\n", GetLastError());
+            }
+        }
+        if (!spawnedOk) {
+            STARTUPINFOA si = { 0 };
+            si.cb = sizeof(si);
+            std::vector<char> cmdBuf(spawnCmdLine.begin(), spawnCmdLine.end());
+            cmdBuf.push_back('\0');
+            spawnedOk = CreateProcessA(NULL, cmdBuf.data(), NULL, NULL, FALSE,
+                                       CREATE_SUSPENDED | CREATE_NEW_CONSOLE, NULL, NULL, &si, &pi);
+        }
+        if (!spawnedOk) {
             printf("[!] CreateProcess failed: error %lu\n", GetLastError());
+            g_UiChannel.SendPhase("ERROR", "", "Failed to spawn target executable.");
+            g_UiChannel.Close();
+            if (hStopEvent) CloseHandle(hStopEvent);
+            if (hCaptureMutex) { ReleaseMutex(hCaptureMutex); CloseHandle(hCaptureMutex); }
             UnmapViewOfFile(buf); CloseHandle(hSection); return 1;
         }
         targetPid = pi.dwProcessId;
@@ -3792,6 +3872,7 @@ int main(int argc, char* argv[]) {
     }
 
     g_Detector.Init(g_DumpDir + "\\alerts.jsonl");
+    g_Detector.SetAlertCallback(OnLiveDetectorAlert);
     g_Detector.SetSsnMap(
         g_Map_NtAllocVM, g_Map_NtProtectVM, g_Map_NtWriteVM, g_Map_NtReadVM,
         g_Map_NtOpenProcess, g_Map_NtCreateThreadEx, g_Map_NtQueueApc,
@@ -3966,11 +4047,46 @@ int main(int argc, char* argv[]) {
         printf("[+] Logging to: %s%s\n", filename, g_EdrMode ? " (EDR mode)" : "");
     }
 
+    g_UiChannel.SendPhase("CAPTURING", g_DumpDir, g_EdrMode ? "EDR System-Wide" : ("PID " + std::to_string(targetPid)));
+    if (!g_EdrMode && targetPid > 4) {
+        g_UiChannel.SendProcess(targetPid, 0, FetchImageFromOs(targetPid));
+    }
+
+    ULONGLONG lastUiStatsTick = GetTickCount64();
+    uint64_t lastUiEvents = 0;
+
     while (g_KeepRunning) {
+        if (hStopEvent && WaitForSingleObject(hStopEvent, 0) == WAIT_OBJECT_0) {
+            g_KeepRunning = FALSE;
+            break;
+        }
         // Driver liveness check: if PidCount is 0, driver has stopped
         if (buf->PidCount == 0) {
             printf("[!] Driver stopped, exiting gracefully...\n");
             break;
+        }
+
+        // Push 4 Hz live aggregated stats over --ui-pipe
+        if (g_UiChannel.IsConnected()) {
+            ULONGLONG nowTick = GetTickCount64();
+            if (nowTick - lastUiStatsTick >= 250) {
+                uint64_t curEv = (uint64_t)InterlockedCompareExchange64(&g_TotalDrainedEvents, 0, 0);
+                double dt = (double)(nowTick - lastUiStatsTick) / 1000.0;
+                uint64_t eps = (dt > 0.01 && curEv >= lastUiEvents) ? (uint64_t)((curEv - lastUiEvents) / dt) : 0;
+                size_t dumpCnt = 0;
+                if (g_DumpLockInit) {
+                    EnterCriticalSection(&g_DumpQueueLock);
+                    dumpCnt = g_DumpPaths.size();
+                    LeaveCriticalSection(&g_DumpQueueLock);
+                }
+                g_UiChannel.SendStats(
+                    curEv, eps, (long)buf->DroppedEvents,
+                    g_TrackedEver.size(), g_AgentSessions.size(),
+                    dumpCnt, g_Detector.AlertCount(),
+                    (long)buf->DriverAuditStatus, g_BinWriter.TotalDiskBytes());
+                lastUiEvents = curEv;
+                lastUiStatsTick = nowTick;
+            }
         }
 
         // Driver-audit status polling (console only — events reach the JSONL
@@ -4102,14 +4218,24 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Early-bird wakeup: if kernel signals NangaInjectEvent on a new tracked PID,
-        // wake in <0.1 ms instead of waiting 10 ms!
-        if (hInjectEvent) {
+        // Early-bird wakeup: wait on both NangaInjectEvent and GUI --stop-event
+        // so Stop responds in <1 ms even without a console.
+        if (hInjectEvent && hStopEvent) {
+            HANDLE hs[2] = { hStopEvent, hInjectEvent };
+            if (WaitForMultipleObjects(2, hs, FALSE, 10) == WAIT_OBJECT_0) {
+                g_KeepRunning = FALSE;
+            }
+        } else if (hStopEvent) {
+            if (WaitForSingleObject(hStopEvent, 10) == WAIT_OBJECT_0) {
+                g_KeepRunning = FALSE;
+            }
+        } else if (hInjectEvent) {
             WaitForSingleObject(hInjectEvent, 10);
         } else {
             Sleep(10);
         }
     }
+    g_UiChannel.SendPhase("REPLAYING", g_DumpDir, "Flushing ring buffer and replaying compressed archive...");
     // Clear capture FIRST so the kernel stops writing to the ring.
     // Any inflight hooks finish their current entry; we ignore those.
     InterlockedExchange(&buf->CaptureEnabled, 0);
@@ -4368,11 +4494,20 @@ int main(int argc, char* argv[]) {
             if (GetFileAttributesA(c.c_str()) != INVALID_FILE_ATTRIBUTES) { scriptPath = c; break; }
         }
         if (!scriptPath.empty()) {
+            g_UiChannel.SendPhase("ANALYZING", g_DumpDir, "Building summary, IOCs, STIX 2.1, SQLite DB, and HTML report...");
             std::string cmd = "python \"" + scriptPath + "\" \"" + g_DumpDir + "\"";
             printf("[*] Running post-capture analyzer: %s\n", scriptPath.c_str());
-            system(cmd.c_str());
+            if (g_UiChannel.IsConnected()) {
+                RunHiddenCommand(cmd);
+            } else {
+                system(cmd.c_str());
+            }
         }
     }
+    g_UiChannel.SendPhase("DONE", g_DumpDir, filename);
+    g_UiChannel.Close();
+    if (hStopEvent) CloseHandle(hStopEvent);
+    if (hCaptureMutex) { ReleaseMutex(hCaptureMutex); CloseHandle(hCaptureMutex); }
     printf("[+] Upload this jsonl file at https://nanga.psiberus.com for analysis\n");
     return 0;
 }

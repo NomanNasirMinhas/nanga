@@ -1,0 +1,472 @@
+use crate::win_ops::find_repo_and_bin;
+use rusqlite::{params_from_iter, types::Value as SqlVal, Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const NANGA_DATA_ROOT: &str = r"C:\NangaData";
+
+#[derive(Serialize, Clone)]
+pub struct SessionListItem {
+    pub name: String,
+    pub path: String,
+    pub modified_epoch: u64,
+    pub verdict: String,
+    pub risk_score: i64,
+    pub total_events: i64,
+    pub process_count: i64,
+    pub alert_count: i64,
+    pub has_db: bool,
+    pub has_pcap: bool,
+    pub has_report: bool,
+}
+
+#[derive(Deserialize)]
+pub struct EventQuery {
+    pub run_dir: String,
+    pub category: Option<String>,
+    pub pid: Option<i64>,
+    pub search: Option<String>,
+    pub evasion_only: bool,
+    pub remote_only: bool,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+#[derive(Serialize)]
+pub struct EventPage {
+    pub total: i64,
+    pub rows: Vec<Value>,
+}
+
+#[derive(Serialize)]
+pub struct SqlResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    pub truncated: bool,
+}
+
+#[derive(Serialize)]
+pub struct DumpPreview {
+    pub filename: String,
+    pub total_size: u64,
+    pub hex_lines: Vec<String>,
+    pub strings: Vec<String>,
+}
+
+fn read_json_file(p: &Path) -> Option<Value> {
+    let txt = fs::read_to_string(p).ok()?;
+    serde_json::from_str(&txt).ok()
+}
+
+pub fn list_sessions() -> Vec<SessionListItem> {
+    let root = Path::new(NANGA_DATA_ROOT);
+    let mut items = Vec::new();
+    let entries = match fs::read_dir(root) {
+        Ok(e) => e,
+        Err(_) => return items,
+    };
+
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = ent.file_name().to_string_lossy().to_string();
+        let modified_epoch = ent
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let sum = read_json_file(&p.join("summary.json"));
+        let verdict = sum
+            .as_ref()
+            .and_then(|v| v.get("verdict"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNANALYZED")
+            .to_string();
+        let risk_score = sum
+            .as_ref()
+            .and_then(|v| v.get("risk_score"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let total_events = sum
+            .as_ref()
+            .and_then(|v| v.pointer("/stats/total_events"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let process_count = sum
+            .as_ref()
+            .and_then(|v| v.pointer("/stats/processes"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let alert_count = sum
+            .as_ref()
+            .and_then(|v| v.pointer("/stats/alerts"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+
+        items.push(SessionListItem {
+            name,
+            path: p.to_string_lossy().to_string(),
+            modified_epoch,
+            verdict,
+            risk_score,
+            total_events,
+            process_count,
+            alert_count,
+            has_db: p.join("session.db").is_file(),
+            has_pcap: p.join("capture.pcapng").is_file(),
+            has_report: p.join("report.html").is_file(),
+        });
+    }
+
+    items.sort_by(|a, b| b.modified_epoch.cmp(&a.modified_epoch));
+    items
+}
+
+pub fn load_session_bundle(run_dir: &str) -> Result<Value, String> {
+    let dir = Path::new(run_dir);
+    if !dir.is_dir() {
+        return Err(format!("Session directory does not exist: {}", run_dir));
+    }
+
+    let summary = read_json_file(&dir.join("summary.json")).unwrap_or(Value::Null);
+    let processes = read_json_file(&dir.join("processes.json")).unwrap_or_else(|| json!([]));
+    let iocs = read_json_file(&dir.join("iocs.json")).unwrap_or(Value::Null);
+    let http_streams = read_json_file(&dir.join("http_streams.json")).unwrap_or_else(|| json!([]));
+
+    let mut alerts = Vec::new();
+    if let Ok(txt) = fs::read_to_string(dir.join("alerts.jsonl")) {
+        for line in txt.lines() {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                alerts.push(v);
+            }
+        }
+    }
+
+    let mut dumps = Vec::new();
+    if let Some(arr) = summary.get("dumped_artifacts").and_then(|v| v.as_array()) {
+        dumps = arr.clone();
+    } else if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let fnm = e.file_name().to_string_lossy().to_string();
+            if fnm.starts_with("writevm_") || fnm.starts_with("unpacked_") || fnm.starts_with("deleted_") {
+                let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+                dumps.push(json!({"filename": fnm, "size": sz}));
+            }
+        }
+    }
+
+    Ok(json!({
+        "run_dir": run_dir,
+        "summary": summary,
+        "processes": processes,
+        "iocs": iocs,
+        "http_streams": http_streams,
+        "alerts": alerts,
+        "dumps": dumps,
+        "has_db": dir.join("session.db").is_file(),
+        "has_pcap": dir.join("capture.pcapng").is_file(),
+        "has_report": dir.join("report.html").is_file(),
+        "has_stix": dir.join("iocs_stix.json").is_file(),
+    }))
+}
+
+fn open_readonly_db(run_dir: &str) -> Result<Connection, String> {
+    let db = Path::new(run_dir).join("session.db");
+    if !db.is_file() {
+        return Err("session.db not found. Click 'Re-Analyze' to index this session.".into());
+    }
+    Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("Failed to open session.db: {}", e))
+}
+
+pub fn query_events(q: EventQuery) -> Result<EventPage, String> {
+    let conn = open_readonly_db(&q.run_dir)?;
+    let mut clauses: Vec<String> = Vec::new();
+    let mut vals: Vec<SqlVal> = Vec::new();
+
+    if let Some(ref cat) = q.category {
+        let c = cat.trim();
+        if !c.is_empty() && c != "ALL" {
+            clauses.push("category = ?".into());
+            vals.push(SqlVal::Text(c.to_string()));
+        }
+    }
+    if let Some(pid) = q.pid {
+        if pid > 0 {
+            clauses.push("(pid = ? OR target_pid = ?)".into());
+            vals.push(SqlVal::Integer(pid));
+            vals.push(SqlVal::Integer(pid));
+        }
+    }
+    if q.evasion_only {
+        clauses.push("(direct_syscall=1 OR indirect_syscall=1 OR unbacked_caller=1 OR ppid_spoofed=1)".into());
+    }
+    if q.remote_only {
+        clauses.push("scope = 'remote'".into());
+    }
+    if let Some(ref s) = q.search {
+        let s = s.trim();
+        if !s.is_empty() {
+            let pat = format!("%{}%", s);
+            clauses.push("(event LIKE ? OR image LIKE ? OR target_image LIKE ? OR payload LIKE ? OR params_json LIKE ?)".into());
+            for _ in 0..5 {
+                vals.push(SqlVal::Text(pat.clone()));
+            }
+        }
+    }
+
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+
+    let count_sql = format!("SELECT COUNT(*) FROM events {}", where_sql);
+    let total: i64 = conn
+        .query_row(&count_sql, params_from_iter(vals.iter()), |r| r.get(0))
+        .map_err(|e| format!("Count query failed: {}", e))?;
+
+    let lim = q.limit.clamp(1, 500);
+    let off = q.offset.max(0);
+    let mut page_vals = vals;
+    page_vals.push(SqlVal::Integer(lim));
+    page_vals.push(SqlVal::Integer(off));
+
+    let sel_sql = format!(
+        "SELECT line_no, timestamp, pid, ppid, target_pid, image, target_image, category, event, ssn, scope, \
+         direct_syscall, indirect_syscall, unbacked_caller, driver_origin, ppid_spoofed, user_rip, payload, params_json, status_name \
+         FROM events {} ORDER BY line_no ASC LIMIT ? OFFSET ?",
+        where_sql
+    );
+
+    let mut stmt = conn.prepare(&sel_sql).map_err(|e| format!("Prepare failed: {}", e))?;
+    let iter = stmt
+        .query_map(params_from_iter(page_vals.iter()), |r| {
+            Ok(json!({
+                "line_no": r.get::<_, i64>(0)?,
+                "timestamp": r.get::<_, i64>(1)?,
+                "pid": r.get::<_, i64>(2)?,
+                "ppid": r.get::<_, i64>(3)?,
+                "target_pid": r.get::<_, i64>(4)?,
+                "image": r.get::<_, String>(5)?,
+                "target_image": r.get::<_, String>(6)?,
+                "category": r.get::<_, String>(7)?,
+                "event": r.get::<_, String>(8)?,
+                "ssn": r.get::<_, i64>(9)?,
+                "scope": r.get::<_, String>(10)?,
+                "direct_syscall": r.get::<_, i64>(11)? != 0,
+                "indirect_syscall": r.get::<_, i64>(12)? != 0,
+                "unbacked_caller": r.get::<_, i64>(13)? != 0,
+                "driver_origin": r.get::<_, i64>(14)? != 0,
+                "ppid_spoofed": r.get::<_, i64>(15)? != 0,
+                "user_rip": r.get::<_, String>(16)?,
+                "payload": r.get::<_, String>(17)?,
+                "params_json": r.get::<_, String>(18)?,
+                "status_name": r.get::<_, String>(19)?,
+            }))
+        })
+        .map_err(|e| format!("Query failed: {}", e))?;
+
+    let mut rows = Vec::new();
+    for item in iter.flatten() {
+        rows.push(item);
+    }
+    Ok(EventPage { total, rows })
+}
+
+pub fn run_custom_sql(run_dir: &str, sql: &str) -> Result<SqlResult, String> {
+    let conn = open_readonly_db(run_dir)?;
+    let mut stmt = conn.prepare(sql).map_err(|e| format!("SQL error: {}", e))?;
+    let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let col_count = columns.len();
+
+    let mut raw_rows = stmt.query([]).map_err(|e| format!("Query error: {}", e))?;
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    while let Some(r) = raw_rows.next().map_err(|e| format!("Row error: {}", e))? {
+        if rows.len() >= 1000 {
+            truncated = true;
+            break;
+        }
+        let mut row = Vec::with_capacity(col_count);
+        for i in 0..col_count {
+            let v = r.get_ref(i).map_err(|e| format!("Col error: {}", e))?;
+            let jv = match v {
+                rusqlite::types::ValueRef::Null => Value::Null,
+                rusqlite::types::ValueRef::Integer(n) => json!(n),
+                rusqlite::types::ValueRef::Real(f) => json!(f),
+                rusqlite::types::ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
+                rusqlite::types::ValueRef::Blob(b) => json!(format!("<blob {} bytes>", b.len())),
+            };
+            row.push(jv);
+        }
+        rows.push(row);
+    }
+
+    Ok(SqlResult {
+        columns,
+        rows,
+        truncated,
+    })
+}
+
+pub fn read_dump_preview(run_dir: &str, filename: &str, max_bytes: usize) -> Result<DumpPreview, String> {
+    // Prevent directory traversal
+    if filename.contains("..") || filename.contains('\\') || filename.contains('/') {
+        return Err("Invalid dump filename.".into());
+    }
+    let path = Path::new(run_dir).join(filename);
+    let data = fs::read(&path).map_err(|e| format!("Cannot read dump: {}", e))?;
+    let total_size = data.len() as u64;
+    let view_len = data.len().min(max_bytes.clamp(256, 16384));
+
+    let mut hex_lines = Vec::new();
+    for (idx, chunk) in data[..view_len].chunks(16).enumerate() {
+        let mut hex = String::with_capacity(48);
+        let mut asc = String::with_capacity(16);
+        for &b in chunk {
+            hex.push_str(&format!("{:02X} ", b));
+            asc.push(if (0x20..0x7F).contains(&b) { b as char } else { '.' });
+        }
+        hex_lines.push(format!("{:08X}  {:<48}  {}", idx * 16, hex, asc));
+    }
+
+    // Extract printable ASCII strings >= 5 chars (cap 250 strings)
+    let mut strings = Vec::new();
+    let mut cur = String::new();
+    for &b in data.iter().take(262_144) {
+        if (0x20..0x7F).contains(&b) {
+            cur.push(b as char);
+        } else {
+            if cur.len() >= 5 {
+                strings.push(cur.clone());
+                if strings.len() >= 250 {
+                    break;
+                }
+            }
+            cur.clear();
+        }
+    }
+    if cur.len() >= 5 && strings.len() < 250 {
+        strings.push(cur);
+    }
+
+    Ok(DumpPreview {
+        filename: filename.to_string(),
+        total_size,
+        hex_lines,
+        strings,
+    })
+}
+
+pub fn reanalyze_session(run_dir: &str) -> Result<String, String> {
+    let script = find_repo_and_bin("nanga_analyze.py")
+        .ok_or_else(|| "nanga_analyze.py not found.".to_string())?;
+    let out = Command::new("python")
+        .args([&script.to_string_lossy(), run_dir])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to invoke python: {}", e))?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.status.success() {
+        Ok(text.trim().to_string())
+    } else {
+        Err(text.trim().to_string())
+    }
+}
+
+pub fn delete_session(run_dir: &str) -> Result<(), String> {
+    let canon_root = PathBuf::from(NANGA_DATA_ROOT)
+        .canonicalize()
+        .map_err(|e| format!("Invalid NangaData root: {}", e))?;
+    let canon_target = PathBuf::from(run_dir)
+        .canonicalize()
+        .map_err(|e| format!("Invalid session path: {}", e))?;
+    if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+        return Err("Refusing to delete path outside C:\\NangaData.".into());
+    }
+    fs::remove_dir_all(&canon_target).map_err(|e| format!("Delete failed: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win_ops;
+
+    #[test]
+    fn test_live_win_ops_enumeration() {
+        let h = win_ops::get_system_health();
+        assert!(h.free_disk_gb > 0.0);
+        let procs = win_ops::list_processes();
+        assert!(!procs.is_empty(), "Expected non-empty process list");
+        let drvs = win_ops::list_drivers();
+        assert!(!drvs.is_empty(), "Expected non-empty loaded kernel driver list");
+    }
+
+    #[test]
+    fn test_dump_traversal_blocked() {
+        let err = read_dump_preview(r"C:\NangaData", r"..\Windows\win.ini", 256);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn test_sqlite_queries_and_dump_preview_on_synth_run() {
+        let synth = r"C:\Users\Hacker\.gemini\antigravity\brain\8a96480c-c6fa-4d79-a7e5-fe0a3c1e905c\scratch\synth_run";
+        if !Path::new(synth).join("session.db").is_file() {
+            return;
+        }
+        let bundle = load_session_bundle(synth).expect("load_session_bundle failed");
+        assert_eq!(bundle["summary"]["verdict"], "MALICIOUS");
+        assert_eq!(bundle["has_db"], true);
+
+        let all_page = query_events(EventQuery {
+            run_dir: synth.to_string(),
+            category: Some("ALL".into()),
+            pid: None,
+            search: None,
+            evasion_only: false,
+            remote_only: false,
+            limit: 50,
+            offset: 0,
+        })
+        .expect("query_events failed");
+        assert_eq!(all_page.total, 16);
+        assert_eq!(all_page.rows.len(), 16);
+
+        let ev_page = query_events(EventQuery {
+            run_dir: synth.to_string(),
+            category: None,
+            pid: None,
+            search: None,
+            evasion_only: true,
+            remote_only: false,
+            limit: 50,
+            offset: 0,
+        })
+        .expect("evasion query failed");
+        assert_eq!(ev_page.total, 2);
+
+        let sql_res = run_custom_sql(synth, "SELECT * FROM v_unsigned_processes")
+            .expect("custom sql failed");
+        assert_eq!(sql_res.rows.len(), 1);
+
+        let dump = read_dump_preview(synth, "writevm_3000_to_4000_0001.bin", 1024)
+            .expect("dump preview failed");
+        assert!(dump.hex_lines[0].contains("4D 5A"));
+        assert!(dump.strings.iter().any(|s| s.contains("evil-c2.example")));
+    }
+}

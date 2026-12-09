@@ -36,6 +36,10 @@ struct PidChainState {
 
 class NangaDetector {
 public:
+    typedef void (*AlertCallbackFn)(const NangaAlert&);
+
+    void SetAlertCallback(AlertCallbackFn cb) { m_alertCb = cb; }
+
     void Init(const std::string& alertFilePath) {
         InitializeCriticalSection(&m_lock);
         m_lockInit = true;
@@ -282,7 +286,9 @@ private:
         }
         printf("[ALERT][%s] %s | pid=%lu (%s) | %s\n",
                sev, rule, (unsigned long)pid, image.c_str(), detail.c_str());
+        AlertCallbackFn cb = m_alertCb;
         LeaveCriticalSection(&m_lock);
+        if (cb) cb(a);
     }
 
     static std::string SafeImg(const UCHAR* s) {
@@ -333,6 +339,7 @@ private:
     CRITICAL_SECTION m_lock = {};
     bool m_lockInit = false;
     FILE* m_fp = nullptr;
+    AlertCallbackFn m_alertCb = nullptr;
     std::vector<NangaAlert> m_alerts;
     std::unordered_map<DWORD, PidChainState> m_states;
     std::unordered_set<std::string> m_dedupe;

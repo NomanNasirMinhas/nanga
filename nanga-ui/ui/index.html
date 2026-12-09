@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nanga — Kernel Process Analyzer &amp; EDR Suite</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Persistent Driver Health & Control Header -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">N</div>
+      <div>
+        <div class="brand-name">NANGA <span class="ver-pill">v2</span></div>
+        <div class="brand-sub">Kernel Syscall &amp; Process Analyzer</div>
+      </div>
+    </div>
+
+    <div class="health-bar" id="health-bar">
+      <span class="pill" id="pill-admin">Admin: ...</span>
+      <span class="pill" id="pill-ts">Test-Sign: ...</span>
+      <span class="pill" id="pill-core">Core: ...</span>
+      <span class="pill" id="pill-mini">Minifilter: ...</span>
+      <span class="pill" id="pill-disk">Disk: ...</span>
+    </div>
+
+    <div class="driver-actions">
+      <button class="btn btn-sm btn-success" id="btn-start-drv" title="Start Nanga_Core then Nanga_Minifilter">Start Drivers</button>
+      <button class="btn btn-sm btn-danger" id="btn-stop-drv" title="Stop Nanga_Minifilter then Nanga_Core">Stop Drivers</button>
+      <button class="btn btn-sm" id="btn-sync-ssns" title="Update live SSDT SSNs from ntdll.dll">Sync SSNs</button>
+      <select class="select-sm" id="sel-mgr-more" title="Additional driver management tasks">
+        <option value="">More Tools...</option>
+        <option value="ConfigureOffsets">Configure Kernel Offsets</option>
+        <option value="Install">Install Driver Services</option>
+        <option value="Uninstall">Uninstall Driver Services</option>
+        <option value="Sign">Self-Sign .sys Binaries</option>
+      </select>
+      <button class="btn btn-sm" id="btn-refresh-all" title="Refresh driver status &amp; sessions">Refresh</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <!-- Left Sidebar: New Capture + Session History -->
+    <aside class="sidebar">
+      <div class="sidebar-top">
+        <button class="btn btn-primary btn-block" id="btn-new-capture">+ New Capture</button>
+        <button class="btn btn-warning btn-block hidden" id="btn-live-view">● Live Capture Active</button>
+        <input type="text" class="input-search" id="session-search" placeholder="Filter sessions..." />
+      </div>
+      <div class="sidebar-header">
+        <span>CAPTURED SESSIONS</span>
+        <span class="muted" id="session-count">0</span>
+      </div>
+      <div class="session-list" id="session-list">
+        <div class="empty-hint">No sessions in C:\NangaData</div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main" id="main-area">
+      <!-- VIEW 1: CAPTURE LAUNCHER -->
+      <section class="view" id="view-launcher">
+        <div class="page-head">
+          <div>
+            <h1>Start New Capture</h1>
+            <p class="muted">Configure kernel syscall hooks, early-bird agent injection, and automated post-capture analysis.</p>
+          </div>
+          <div class="preset-group">
+            <span class="muted">Presets:</span>
+            <button class="btn btn-xs" data-preset="triage">Malware Triage</button>
+            <button class="btn btn-xs" data-preset="evasion">Deep Evasion + ETW-TI</button>
+            <button class="btn btn-xs" data-preset="edr">Stealthy EDR</button>
+            <button class="btn btn-xs" data-preset="driver">BYOVD Driver Audit</button>
+          </div>
+        </div>
+
+        <div class="mode-tabs" id="mode-tabs">
+          <button class="mode-tab active" data-mode="spawn">Spawn Executable (-s)</button>
+          <button class="mode-tab" data-mode="attach">Attach to Running PID</button>
+          <button class="mode-tab" data-mode="edr">System-Wide EDR (--edr)</button>
+          <button class="mode-tab" data-mode="driver">Kernel Driver Audit (-D)</button>
+        </div>
+
+        <!-- Mode-specific Target Card -->
+        <div class="card" id="mode-panel-spawn">
+          <h3>Target Executable</h3>
+          <div class="form-row">
+            <input type="text" id="spawn-exe" class="input grow" placeholder="C:\Samples\sample.exe" />
+            <button class="btn" id="btn-browse-exe">Browse...</button>
+          </div>
+          <div class="form-row">
+            <input type="text" id="spawn-args" class="input grow" placeholder="Optional command-line arguments (e.g. /c ipconfig /all)" />
+          </div>
+          <label class="chk-row">
+            <input type="checkbox" id="opt-de-elevate" checked />
+            <span><strong>Run target at Medium integrity (--de-elevate)</strong> — prevents malware launched from Admin UI from inheriting Administrator privileges</span>
+          </label>
+        </div>
+
+        <div class="card hidden" id="mode-panel-attach">
+          <div class="card-head">
+            <h3>Select Running Process</h3>
+            <div class="form-row compact">
+              <input type="text" id="proc-filter" class="input" placeholder="Search PID or process name..." />
+              <button class="btn btn-sm" id="btn-reload-procs">Reload</button>
+            </div>
+          </div>
+          <div class="selected-banner" id="selected-pid-banner">No process selected. Click a row below or enter PID:
+            <input type="number" id="attach-pid-input" class="input input-pid" placeholder="PID" />
+          </div>
+          <div class="picker-table-wrap">
+            <table class="tbl tbl-compact">
+              <thead><tr><th>PID</th><th>PPID</th><th>Process</th><th>Full Image Path</th></tr></thead>
+              <tbody id="proc-picker-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card hidden" id="mode-panel-edr">
+          <h3>System-Wide EDR Mode</h3>
+          <p class="muted">Captures all processes across the system. Nanga UI and WebView2 processes are automatically excluded to prevent self-monitoring loops.</p>
+        </div>
+
+        <div class="card hidden" id="mode-panel-driver">
+          <div class="card-head">
+            <h3>Select Loaded Kernel Driver to Audit</h3>
+            <div class="form-row compact">
+              <input type="text" id="drv-filter" class="input" placeholder="Search .sys driver..." />
+              <button class="btn btn-sm" id="btn-reload-drvs">Reload</button>
+            </div>
+          </div>
+          <div class="form-row">
+            <input type="text" id="driver-name-input" class="input grow" placeholder="Driver basename (e.g. RTCore64.sys)" />
+          </div>
+          <div class="picker-table-wrap">
+            <table class="tbl tbl-compact">
+              <thead><tr><th>Driver Name</th><th>Kernel Base Address</th></tr></thead>
+              <tbody id="drv-picker-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Capture Options Grid -->
+        <div class="grid-2">
+          <div class="card">
+            <h3>Sensors &amp; Behavioral Hooks</h3>
+            <div class="chk-grid">
+              <label class="chk-row"><input type="checkbox" id="opt-inject" checked /> <span>Early-Bird Agent DLL (<code>-i</code> — TLS/HTTP/DNS/OpenSSL)</span></label>
+              <label class="chk-row"><input type="checkbox" id="opt-etw" /> <span>ETW Threat Intelligence (<code>-e</code> — elevates collector to SYSTEM)</span></label>
+              <label class="chk-row"><input type="checkbox" id="opt-low-layers" /> <span>WFP Low Network Layers (<code>-l</code> — IP/MAC packets)</span></label>
+              <label class="chk-row"><input type="checkbox" id="opt-targeted" /> <span>Kernel Targeted Filter (<code>--targeted</code> — lowest overhead)</span></label>
+              <label class="chk-row"><input type="checkbox" id="opt-drop-noisy" checked /> <span>Drop Noisy Queries (<code>--drop-noisy-queries</code>)</span></label>
+              <label class="chk-row"><input type="checkbox" id="opt-stacks" /> <span>Capture User Call Stacks on All Syscalls (<code>--stacks</code>)</span></label>
+            </div>
+
+            <div class="sub-label">Optional Co-Audited Driver (attach/spawn/EDR)</div>
+            <input type="text" id="opt-extra-driver" class="input" placeholder="Optional driver name (e.g. target.sys)" />
+          </div>
+
+          <div class="card">
+            <h3>Categories, Exclusions &amp; Storage</h3>
+            <div class="sub-label">Enabled Categories</div>
+            <div class="cat-chips" id="cat-chips">
+              <label class="chip"><input type="checkbox" value="KERNEL" checked /> KERNEL</label>
+              <label class="chip"><input type="checkbox" value="FILE" checked /> FILE</label>
+              <label class="chip"><input type="checkbox" value="REG" checked /> REG</label>
+              <label class="chip"><input type="checkbox" value="NET" checked /> NET</label>
+              <label class="chip"><input type="checkbox" value="NET_ALE" checked /> NET_ALE</label>
+              <label class="chip"><input type="checkbox" value="PROC" checked /> PROC</label>
+              <label class="chip"><input type="checkbox" value="THREAD" checked /> THREAD</label>
+              <label class="chip"><input type="checkbox" value="DRIVER" checked /> DRIVER</label>
+            </div>
+
+            <div class="sub-label">Excluded Images (comma-separated, up to 14)</div>
+            <input type="text" id="opt-exclude" class="input" value="MsMpEng.exe, SearchIndexer.exe" />
+
+            <div class="form-row" style="margin-top:10px">
+              <label class="muted">Disk Budget (MB):</label>
+              <input type="number" id="opt-disk-mb" class="input input-pid" value="512" min="32" max="16384" />
+              <label class="chk-inline"><input type="checkbox" id="opt-compress" checked /> LZ4</label>
+              <label class="chk-inline"><input type="checkbox" id="opt-pcap" checked /> PCAPNG</label>
+              <label class="chk-inline"><input type="checkbox" id="opt-analyze" checked /> Auto-Analyze</label>
+            </div>
+          </div>
+        </div>
+
+        <div class="launch-footer">
+          <div class="warn-text hidden" id="launch-driver-warn">⚠ Nanga_Core driver is not running. Start Drivers in the top bar before launching.</div>
+          <button class="btn btn-primary btn-lg" id="btn-launch-capture">▶ Launch Capture</button>
+        </div>
+      </section>
+
+      <!-- VIEW 2: LIVE CAPTURE DASHBOARD -->
+      <section class="view hidden" id="view-live">
+        <div class="live-banner">
+          <div class="live-status-left">
+            <span class="pulse-dot"></span>
+            <div>
+              <div class="live-phase" id="live-phase-title">CAPTURING</div>
+              <div class="muted" id="live-phase-detail">Streaming telemetry from kernel ring buffer...</div>
+            </div>
+          </div>
+          <div class="live-controls">
+            <button class="btn btn-danger btn-lg" id="btn-stop-capture">■ Stop &amp; Analyze</button>
+            <button class="btn btn-sm hidden" id="btn-force-kill" title="Emergency kill if collector is hung">Force Kill</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi"><div class="kpi-label">Events / sec</div><div class="kpi-val cyan" id="kpi-eps">0</div></div>
+          <div class="kpi"><div class="kpi-label">Total Drained</div><div class="kpi-val" id="kpi-events">0</div></div>
+          <div class="kpi"><div class="kpi-label">Ring Drops</div><div class="kpi-val" id="kpi-drops">0</div></div>
+          <div class="kpi"><div class="kpi-label">Tracked PIDs</div><div class="kpi-val" id="kpi-pids">0</div></div>
+          <div class="kpi"><div class="kpi-label">Live Alerts</div><div class="kpi-val red" id="kpi-alerts">0</div></div>
+          <div class="kpi"><div class="kpi-label">Agents / Dumps / Disk</div><div class="kpi-val sm" id="kpi-misc">0 / 0 / 0 MB</div></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3>Throughput (Events / sec — 4 Hz)</h3>
+            <span class="muted" id="live-run-dir"></span>
+          </div>
+          <svg id="eps-sparkline" viewBox="0 0 600 90" preserveAspectRatio="none" class="sparkline">
+            <polyline id="eps-poly" fill="none" stroke="#38bdf8" stroke-width="2" points="" />
+          </svg>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head"><h3>Live Behavioral Alerts</h3><span class="muted" id="live-alert-count">0</span></div>
+            <div class="scroll-box" id="live-alerts-box"><div class="empty-hint">Waiting for behavioral triggers...</div></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Live Tracked Processes</h3><span class="muted" id="live-proc-count">0</span></div>
+            <div class="scroll-box" id="live-procs-box"><div class="empty-hint">Waiting for process events...</div></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: SESSION EXPLORER -->
+      <section class="view hidden" id="view-session">
+        <div class="session-head">
+          <div class="session-title-wrap">
+            <div class="verdict-badge" id="sess-verdict">BENIGN</div>
+            <div>
+              <h1 id="sess-name">Session</h1>
+              <div class="muted" id="sess-meta"></div>
+            </div>
+          </div>
+          <div class="session-actions">
+            <button class="btn btn-sm btn-primary" id="btn-open-report">Open report.html</button>
+            <button class="btn btn-sm" id="btn-open-wireshark">Wireshark (PCAPNG)</button>
+            <button class="btn btn-sm" id="btn-open-folder">Open Folder</button>
+            <button class="btn btn-sm" id="btn-reanalyze">Re-Analyze</button>
+            <button class="btn btn-sm btn-danger" id="btn-delete-session">Delete</button>
+          </div>
+        </div>
+
+        <div class="tabs" id="session-tabs">
+          <button class="tab active" data-tab="overview">Overview &amp; MITRE</button>
+          <button class="tab" data-tab="processes">Processes</button>
+          <button class="tab" data-tab="timeline">Timeline (SQLite)</button>
+          <button class="tab" data-tab="diff">Artifact Diff</button>
+          <button class="tab" data-tab="network">Network &amp; HTTP</button>
+          <button class="tab" data-tab="iocs">IOCs &amp; STIX</button>
+          <button class="tab" data-tab="dumps">Forensic Dumps</button>
+          <button class="tab" data-tab="sql">SQL Console</button>
+        </div>
+
+        <!-- TAB: OVERVIEW & MITRE -->
+        <div class="tab-panel" id="tab-overview">
+          <div class="kpi-grid" id="ov-kpis"></div>
+          <div class="card">
+            <div class="card-head"><h3>MITRE ATT&amp;CK Heatmap</h3><span class="muted">Detected techniques mapped from alerts &amp; kernel syscalls</span></div>
+            <div class="mitre-grid" id="ov-mitre"></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h3>Behavioral Alerts</h3><span class="muted" id="ov-alert-cnt">0</span></div>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>Severity</th><th>Rule</th><th>MITRE</th><th>PID</th><th>Image</th><th>Detail</th></tr></thead>
+                <tbody id="ov-alerts-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: PROCESSES -->
+        <div class="tab-panel hidden" id="tab-processes">
+          <div class="card">
+            <div class="card-head">
+              <h3>Process Identity &amp; Tree</h3>
+              <input type="text" id="sess-proc-filter" class="input" placeholder="Filter image, signer, SHA-256..." />
+            </div>
+            <div class="table-wrap">
+              <table class="tbl">
+                <thead><tr><th>PID</th><th>PPID</th><th>Image</th><th>Signed / Signer</th><th>Integrity</th><th>Privileges</th><th>SHA-256</th><th>Command Line</th></tr></thead>
+                <tbody id="sess-procs-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: TIMELINE (SQLITE PAGINATED) -->
+        <div class="tab-panel hidden" id="tab-timeline">
+          <div class="card">
+            <div class="toolbar">
+              <select id="tl-cat" class="select-sm">
+                <option value="ALL">All Categories</option>
+                <option value="KERNEL">KERNEL</option>
+                <option value="PROCESS">PROCESS</option>
+                <option value="THREAD">THREAD</option>
+                <option value="MEMORY">MEMORY</option>
+                <option value="FILE_SYSTEM">FILE_SYSTEM</option>
+                <option value="REGISTRY">REGISTRY</option>
+                <option value="NETWORK">NETWORK</option>
+                <option value="DRIVER">DRIVER</option>
+                <option value="AGENT">AGENT</option>
+                <option value="TLS">TLS</option>
+              </select>
+              <input type="number" id="tl-pid" class="input input-pid" placeholder="PID" />
+              <input type="text" id="tl-search" class="input grow" placeholder="Search event, image, path, params..." />
+              <label class="chk-inline"><input type="checkbox" id="tl-evasion" /> Evasion Only</label>
+              <label class="chk-inline"><input type="checkbox" id="tl-remote" /> Remote Only</label>
+              <button class="btn btn-sm btn-primary" id="tl-apply">Filter</button>
+            </div>
+            <div class="pager-bar">
+              <span class="muted" id="tl-status">0 events</span>
+              <div class="form-row compact">
+                <button class="btn btn-xs" id="tl-prev">◀ Prev</button>
+                <span id="tl-page">Page 1</span>
+                <button class="btn btn-xs" id="tl-next">Next ▶</button>
+              </div>
+            </div>
+            <div class="split-pane">
+              <div class="table-wrap tall">
+                <table class="tbl tbl-compact">
+                  <thead><tr><th>#</th><th>PID</th><th>Image</th><th>Cat</th><th>Event</th><th>Target</th><th>Flags</th><th>Payload / Params</th><th>Status</th></tr></thead>
+                  <tbody id="tl-body"></tbody>
+                </table>
+              </div>
+              <div class="inspector" id="tl-inspector">
+                <div class="empty-hint">Click any event row to inspect full JSON parameters, flags, and RIP.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: ARTIFACT DIFF -->
+        <div class="tab-panel hidden" id="tab-diff">
+          <div class="grid-2" id="diff-grid"></div>
+        </div>
+
+        <!-- TAB: NETWORK & HTTP -->
+        <div class="tab-panel hidden" id="tab-network">
+          <div class="grid-2">
+            <div class="card">
+              <h3>Network IPs &amp; Flows</h3>
+              <div class="table-wrap"><table class="tbl tbl-compact"><thead><tr><th>IP : Port</th><th>Proto</th><th>Scope</th><th>Process</th><th>Hits</th></tr></thead><tbody id="net-ips-body"></tbody></table></div>
+            </div>
+            <div class="card">
+              <h3>DNS &amp; TLS SNI Domains</h3>
+              <div class="table-wrap"><table class="tbl tbl-compact"><thead><tr><th>Domain (Defanged)</th><th>Hits</th><th>PIDs</th></tr></thead><tbody id="net-doms-body"></tbody></table></div>
+            </div>
+          </div>
+          <div class="card">
+            <h3>Reassembled Plaintext HTTP / TLS Streams</h3>
+            <div id="net-streams-box"></div>
+          </div>
+        </div>
+
+        <!-- TAB: IOCs & STIX -->
+        <div class="tab-panel hidden" id="tab-iocs">
+          <div class="card">
+            <div class="card-head">
+              <h3>Extracted Indicators of Compromise</h3>
+              <div class="form-row compact">
+                <button class="btn btn-sm btn-primary" id="btn-copy-iocs">Copy Defanged IOCs</button>
+                <button class="btn btn-sm" id="btn-open-stix">Open iocs_stix.json</button>
+                <button class="btn btn-sm" id="btn-open-csv">Open iocs.csv</button>
+              </div>
+            </div>
+            <pre class="code-box" id="iocs-text"></pre>
+          </div>
+        </div>
+
+        <!-- TAB: FORENSIC DUMPS -->
+        <div class="tab-panel hidden" id="tab-dumps">
+          <div class="split-pane">
+            <div class="card">
+              <h3>Dumped Memory &amp; Pre-Delete Artifacts</h3>
+              <div class="table-wrap">
+                <table class="tbl tbl-compact">
+                  <thead><tr><th>Filename</th><th>Kind</th><th>Size</th><th>Entropy</th><th>Magic</th></tr></thead>
+                  <tbody id="dumps-body"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h3 id="dump-viewer-title">Hex &amp; Strings Inspector</h3>
+                <div class="form-row compact">
+                  <button class="btn btn-xs active" id="btn-dump-hex">Hex View</button>
+                  <button class="btn btn-xs" id="btn-dump-str">Strings</button>
+                </div>
+              </div>
+              <pre class="code-box tall" id="dump-viewer-body">Select a dumped .bin file on the left to inspect its hex bytes and extracted strings.</pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: SQL CONSOLE -->
+        <div class="tab-panel hidden" id="tab-sql">
+          <div class="card">
+            <div class="view-pills" id="sql-quick-views">
+              <button class="btn btn-xs" data-sql="SELECT * FROM v_process_tree">v_process_tree</button>
+              <button class="btn btn-xs" data-sql="SELECT * FROM v_injections">v_injections</button>
+              <button class="btn btn-xs" data-sql="SELECT * FROM v_evasion_syscalls">v_evasion_syscalls</button>
+              <button class="btn btn-xs" data-sql="SELECT * FROM v_unsigned_processes">v_unsigned_processes</button>
+              <button class="btn btn-xs" data-sql="SELECT * FROM v_network_flows LIMIT 200">v_network_flows</button>
+              <button class="btn btn-xs" data-sql="SELECT * FROM v_file_changes LIMIT 200">v_file_changes</button>
+              <button class="btn btn-xs" data-sql="SELECT * FROM v_reg_changes LIMIT 200">v_reg_changes</button>
+              <button class="btn btn-xs" data-sql="SELECT * FROM v_driver_activity LIMIT 200">v_driver_activity</button>
+            </div>
+            <div class="form-row" style="margin-top:8px">
+              <textarea id="sql-input" class="sql-textarea" rows="3">SELECT * FROM v_evasion_syscalls LIMIT 100;</textarea>
+              <button class="btn btn-primary" id="btn-run-sql">Run SQL</button>
+            </div>
+            <div class="muted" id="sql-meta" style="margin:6px 0"></div>
+            <div class="table-wrap tall">
+              <table class="tbl tbl-compact" id="sql-result-tbl">
+                <thead id="sql-res-head"></thead>
+                <tbody id="sql-res-body"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast notification bar -->
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

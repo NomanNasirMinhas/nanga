@@ -48,6 +48,7 @@ Nanga captures every meaningful kernel interaction — syscalls, file operations
 | **Live Behavioral Detection** | Real-time 11-rule streaming detector (`alerts.jsonl`) for PPID spoofing, injection chains, process hollowing, LSASS access, BYOVD primitives, RWX unpackers, persistence, and PE/high-entropy dump scanning |
 | **Process Identity & PPID Spoofing** | Kernel compares `CreatingThreadId.UniqueProcess` vs `ParentProcessId` (`ENTRY_FLAG_PPID_SPOOFED`) and auto-tracks children even under spoofed PPID; reader enriches every tracked PID with SHA-256 (`BCrypt`), embedded + `.cat` catalog Authenticode signer (`WinVerifyTrust`), token Integrity Level, privileges, and WoW64 (`processes.json`) |
 | **Post-Run Analysis & Reporting** | Pure-stdlib `nanga_analyze.py` runs automatically on capture stop (disable with `--no-analyze`) to produce System Artifact Diff (`summary.json`), IOCs + STIX 2.1 (`iocs.json`, `iocs.csv`, `iocs_stix.json`), reassembled HTTP/TLS streams (`http_streams.json`), indexed SQLite DB with 8 analyst views (`session.db`), and a standalone offline dark-mode `report.html` with MITRE ATT&CK matrix & risk score |
+| **Desktop GUI (`nanga-ui.exe`)** | Lightweight Tauri v2 desktop app (~10–15 MB, zero external CDNs, bundled SQLite) providing one-click driver health/start/stop, 4-mode Capture Launcher (with live process/driver pickers & Medium-integrity `--de-elevate` spawn), 4 Hz Live Dashboard (sparkline, alerts, process tree, graceful Stop), and full Session Explorer (MITRE heatmap, paginated SQLite timeline, Artifact Diff, HTTP/TLS viewer, Hex/Strings dump inspector, SQL Console) |
 | **Forensic Dumping** | Async `DumpWorkerThread` captures remote `NtWriteVirtualMemory` payloads, `NtProtectVirtualMemory` RW→RX/RWX unpacked regions, and pre-delete file snapshots |
 | **Per-CPU Lock-Free Rings & LZ4 Archive** | 16 cache-line-isolated per-CPU lanes × 4096 × 920 B with seqlock sequence verification, hardened SYSTEM+Admin DACL, kernel-side filter policies, and rotating LZ4-compressed `.nbin` segments |
 | **Dynamic SSN & Offset Overrides** | `ConfigureSsns` and `ConfigureOffsets` plus `RtlGetVersion` build detection survive Windows updates without recompiling |
@@ -285,7 +286,15 @@ This reads live SSNs from `ntdll.dll` and writes them to the driver's registry p
 
 ## Usage
 
-### Attach to a running process
+### Desktop GUI (recommended)
+
+Launch `reader\x64\Release\nanga-ui.exe` (requests Administrator elevation via UAC):
+- **Top bar**: Check Test-Signing & driver health, start/stop `Nanga_Core` and `Nanga_Minifilter` in safe order, sync live SSNs.
+- **New Capture**: Choose **Spawn Executable** (with Medium-integrity `--de-elevate` enabled by default), **Attach to PID** (live process picker), **System-Wide EDR**, or **Kernel Driver Audit** (live loaded-driver picker).
+- **Live Dashboard**: Monitor events/sec, ring drops, live behavioral alerts, and spawned processes, then click **Stop & Analyze** for graceful flush + automatic report opening.
+- **Session Explorer**: Browse any run in `C:\NangaData\`, inspect MITRE ATT&CK hits, filter millions of events via paginated SQLite, view Hex/Strings of forensic dumps, open `capture.pcapng` in Wireshark, or run custom SQL queries.
+
+### CLI (`reader.exe`)
 
 ```cmd
 # Attach to a running process (with early-bird agent injection)
@@ -419,7 +428,11 @@ nanga/
 ├── agent-dll/
 │   └── src/lib.rs         # Rust DLL: SChannel/OpenSSL TLS, WinHTTP/WinINet, DNS, Winsock, LdrLoadDll hooks
 │
-├── Nanga_Manager.ps1      # PowerShell lifecycle script (Build/Sign/Install/Start/Stop/ConfigureSsns/ConfigureOffsets)
+├── nanga-ui/
+│   ├── src/               # Tauri v2 Rust backend (SCM driver control, named-pipe IPC, read-only SQLite engine)
+│   └── ui/                # Zero-CDN offline dark-mode frontend (Launcher, Live Dashboard, Session Explorer)
+│
+├── Nanga_Manager.ps1      # PowerShell lifecycle script (Build/BuildUI/Sign/Install/Start/Stop/ConfigureSsns/ConfigureOffsets)
 ├── cmd.md                 # Raw build command reference
 └── plan.md                # Capture-all-filter-at-stop design document
 ```

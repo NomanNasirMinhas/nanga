@@ -2,7 +2,7 @@
 
 param(
     [Parameter(Mandatory=$false, Position=0)]
-    [ValidateSet("Stop","Build","Sign","Install","Start","Uninstall","All","ConfigureSsns","ConfigureOffsets")]
+    [ValidateSet("Stop","Build","BuildUI","Sign","Install","Start","Uninstall","All","ConfigureSsns","ConfigureOffsets")]
     [string]$Command = "All"
 )
 
@@ -139,7 +139,7 @@ if ($Command -in @("Build", "All")) {
     $readerOutDir = Join-Path $PWD "reader\x64\Release"
     if (-not (Test-Path $readerOutDir)) { New-Item -ItemType Directory -Force -Path $readerOutDir | Out-Null }
     & cl.exe /std:c++20 /O2 /EHsc /W3 /I"reader" "reader\reader.cpp" `
-        /link psapi.lib tdh.lib advapi32.lib bcrypt.lib wintrust.lib crypt32.lib /OUT:"$readerOutDir\reader.exe"
+        /link psapi.lib tdh.lib advapi32.lib user32.lib bcrypt.lib wintrust.lib crypt32.lib /OUT:"$readerOutDir\reader.exe"
     if ($LASTEXITCODE -ne 0) { Write-Host "[!] reader.exe build failed!" -ForegroundColor Red; exit 1 }
     if (Test-Path "nanga_analyze.py") { Copy-Item -Force "nanga_analyze.py" (Join-Path $readerOutDir "nanga_analyze.py") }
 
@@ -160,6 +160,30 @@ if ($Command -in @("Build", "All")) {
             if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Force -Path $dst | Out-Null }
             Copy-Item -Force $src (Join-Path $dst "sheldon_agent.dll")
             Write-Host "[+] sheldon_agent.dll staged at $dst" -ForegroundColor Cyan
+        }
+    }
+}
+
+# 2b. BUILD DESKTOP UI (Tauri v2)
+if ($Command -in @("Build", "BuildUI", "All")) {
+    if (Test-Path (Join-Path $PWD "nanga-ui\Cargo.toml")) {
+        Write-Host "[*] Compiling nanga-ui.exe (Tauri v2 Desktop App)..." -ForegroundColor Cyan
+        if (-not (Get-Command cargo.exe -ErrorAction SilentlyContinue)) {
+            Write-Host "[!] cargo.exe not found - skipping nanga-ui.exe" -ForegroundColor Yellow
+        } else {
+            Push-Location (Join-Path $PWD "nanga-ui")
+            cargo build --release
+            $uiExit = $LASTEXITCODE
+            Pop-Location
+            if ($uiExit -ne 0) {
+                Write-Host "[!] nanga-ui.exe build failed (exit $uiExit)" -ForegroundColor Red
+            } else {
+                $uiSrc = Join-Path $PWD "nanga-ui\target\release\nanga-ui.exe"
+                $dst = Join-Path $PWD "reader\x64\Release"
+                if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Force -Path $dst | Out-Null }
+                Copy-Item -Force $uiSrc (Join-Path $dst "nanga-ui.exe")
+                Write-Host "[+] nanga-ui.exe staged at $dst" -ForegroundColor Cyan
+            }
         }
     }
 }
