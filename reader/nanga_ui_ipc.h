@@ -104,11 +104,38 @@ public:
         SendLine(s);
     }
 
-    void SendProcess(DWORD pid, DWORD ppid, const std::string& image) {
+    void SendProcess(DWORD pid, DWORD ppid, const std::string& image,
+                     const char* role = "child", const std::string& cmdline = "",
+                     bool ppidSpoofed = false, DWORD realPpid = 0) {
         if (!IsConnected()) return;
         std::string s = "{\"type\":\"process\",\"pid\":" + std::to_string(pid)
             + ",\"ppid\":" + std::to_string(ppid)
+            + ",\"image\":\"" + Esc(image)
+            + "\",\"role\":\"" + Esc(role ? role : "child")
+            + "\",\"status\":\"running\""
+            + ",\"cmdline\":\"" + Esc(cmdline)
+            + "\",\"ppid_spoofed\":" + (ppidSpoofed ? "true" : "false")
+            + ",\"real_ppid\":" + std::to_string(realPpid) + "}";
+        SendLine(s);
+    }
+
+    void SendProcessExit(DWORD pid, const std::string& image = "") {
+        if (!IsConnected()) return;
+        std::string s = "{\"type\":\"process_exit\",\"pid\":" + std::to_string(pid)
             + ",\"image\":\"" + Esc(image) + "\"}";
+        SendLine(s);
+    }
+
+    void SendProcessRelation(DWORD srcPid, const std::string& srcImage,
+                             DWORD dstPid, const std::string& dstImage,
+                             const char* kind, const char* api) {
+        if (!IsConnected()) return;
+        std::string s = "{\"type\":\"relation\",\"src_pid\":" + std::to_string(srcPid)
+            + ",\"src_image\":\"" + Esc(srcImage)
+            + "\",\"dst_pid\":" + std::to_string(dstPid)
+            + ",\"dst_image\":\"" + Esc(dstImage)
+            + "\",\"kind\":\"" + Esc(kind ? kind : "interacted")
+            + "\",\"api\":\"" + Esc(api ? api : "") + "\"}";
         SendLine(s);
     }
 

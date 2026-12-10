@@ -18,25 +18,24 @@
     </div>
 
     <div class="health-bar" id="health-bar">
-      <span class="pill" id="pill-admin">Admin: ...</span>
-      <span class="pill" id="pill-ts">Test-Sign: ...</span>
-      <span class="pill" id="pill-core">Core: ...</span>
-      <span class="pill" id="pill-mini">Minifilter: ...</span>
-      <span class="pill" id="pill-disk">Disk: ...</span>
+      <span class="pill" id="pill-admin"><span class="dot"></span>Admin: ...</span>
+      <span class="pill" id="pill-ts"><span class="dot"></span>Test-Sign: ...</span>
+      <span class="pill" id="pill-core"><span class="dot"></span>Core: ...</span>
+      <span class="pill" id="pill-mini"><span class="dot"></span>Minifilter: ...</span>
+      <span class="pill" id="pill-disk"><span class="dot"></span>Disk: ...</span>
     </div>
 
     <div class="driver-actions">
-      <button class="btn btn-sm btn-success" id="btn-start-drv" title="Start Nanga_Core then Nanga_Minifilter">Start Drivers</button>
-      <button class="btn btn-sm btn-danger" id="btn-stop-drv" title="Stop Nanga_Minifilter then Nanga_Core">Stop Drivers</button>
+      <button class="btn btn-sm btn-driver-toggle" id="btn-toggle-drv" title="Start or stop Nanga kernel drivers">Start Drivers</button>
       <button class="btn btn-sm" id="btn-sync-ssns" title="Update live SSDT SSNs from ntdll.dll">Sync SSNs</button>
       <select class="select-sm" id="sel-mgr-more" title="Additional driver management tasks">
-        <option value="">More Tools...</option>
+        <option value="">Tools ▾</option>
         <option value="ConfigureOffsets">Configure Kernel Offsets</option>
         <option value="Install">Install Driver Services</option>
         <option value="Uninstall">Uninstall Driver Services</option>
         <option value="Sign">Self-Sign .sys Binaries</option>
       </select>
-      <button class="btn btn-sm" id="btn-refresh-all" title="Refresh driver status &amp; sessions">Refresh</button>
+      <button class="btn btn-sm btn-icon" id="btn-refresh-all" title="Refresh driver status &amp; sessions">↻</button>
     </div>
   </header>
 
@@ -45,12 +44,14 @@
     <aside class="sidebar">
       <div class="sidebar-top">
         <button class="btn btn-primary btn-block" id="btn-new-capture">+ New Capture</button>
-        <button class="btn btn-warning btn-block hidden" id="btn-live-view">● Live Capture Active</button>
-        <input type="text" class="input-search" id="session-search" placeholder="Filter sessions..." />
+        <button class="btn btn-live-pill btn-block hidden" id="btn-live-view">
+          <span class="pulse-dot sm"></span> Live Capture Active
+        </button>
+        <input type="text" class="input-search" id="session-search" placeholder="Search sessions or verdict..." />
       </div>
       <div class="sidebar-header">
         <span>CAPTURED SESSIONS</span>
-        <span class="muted" id="session-count">0</span>
+        <span class="count-badge" id="session-count">0</span>
       </div>
       <div class="session-list" id="session-list">
         <div class="empty-hint">No sessions in C:\NangaData</div>
@@ -63,38 +64,41 @@
       <section class="view" id="view-launcher">
         <div class="page-head">
           <div>
-            <h1>Start New Capture</h1>
-            <p class="muted">Configure kernel syscall hooks, early-bird agent injection, and automated post-capture analysis.</p>
+            <h1>New Capture Session</h1>
+            <p class="muted">Configure kernel syscall hooks, early-bird agent injection, and automated forensic analysis.</p>
           </div>
           <div class="preset-group">
             <span class="muted">Presets:</span>
-            <button class="btn btn-xs" data-preset="triage">Malware Triage</button>
-            <button class="btn btn-xs" data-preset="evasion">Deep Evasion + ETW-TI</button>
-            <button class="btn btn-xs" data-preset="edr">Stealthy EDR</button>
-            <button class="btn btn-xs" data-preset="driver">BYOVD Driver Audit</button>
+            <button class="btn btn-xs preset-btn" data-preset="triage">Malware Triage</button>
+            <button class="btn btn-xs preset-btn" data-preset="evasion">Deep Evasion + ETW-TI</button>
+            <button class="btn btn-xs preset-btn" data-preset="edr">Stealthy EDR</button>
+            <button class="btn btn-xs preset-btn" data-preset="driver">BYOVD Audit</button>
           </div>
         </div>
 
         <div class="mode-tabs" id="mode-tabs">
-          <button class="mode-tab active" data-mode="spawn">Spawn Executable (-s)</button>
-          <button class="mode-tab" data-mode="attach">Attach to Running PID</button>
-          <button class="mode-tab" data-mode="edr">System-Wide EDR (--edr)</button>
-          <button class="mode-tab" data-mode="driver">Kernel Driver Audit (-D)</button>
+          <button class="mode-tab active" data-mode="spawn">Spawn Executable</button>
+          <button class="mode-tab" data-mode="attach">Attach to PID</button>
+          <button class="mode-tab" data-mode="edr">System-Wide EDR</button>
+          <button class="mode-tab" data-mode="driver">Kernel Driver Audit</button>
         </div>
 
         <!-- Mode-specific Target Card -->
         <div class="card" id="mode-panel-spawn">
-          <h3>Target Executable</h3>
+          <div class="card-head">
+            <h3>Target Executable</h3>
+            <span class="muted">Suspended spawn — hooks attach before first instruction</span>
+          </div>
           <div class="form-row">
-            <input type="text" id="spawn-exe" class="input grow" placeholder="C:\Samples\sample.exe" />
+            <input type="text" id="spawn-exe" class="input grow mono" placeholder="C:\Samples\sample.exe" />
             <button class="btn" id="btn-browse-exe">Browse...</button>
           </div>
           <div class="form-row">
-            <input type="text" id="spawn-args" class="input grow" placeholder="Optional command-line arguments (e.g. /c ipconfig /all)" />
+            <input type="text" id="spawn-args" class="input grow mono" placeholder="Optional command-line arguments (e.g. /c ipconfig /all)" />
           </div>
           <label class="chk-row">
             <input type="checkbox" id="opt-de-elevate" checked />
-            <span><strong>Run target at Medium integrity (--de-elevate)</strong> — prevents malware launched from Admin UI from inheriting Administrator privileges</span>
+            <span><strong>Run target at Medium integrity</strong> <code class="inline-code">--de-elevate</code> — prevents malware from inheriting Admin privileges</span>
           </label>
         </div>
 
@@ -102,12 +106,13 @@
           <div class="card-head">
             <h3>Select Running Process</h3>
             <div class="form-row compact">
-              <input type="text" id="proc-filter" class="input" placeholder="Search PID or process name..." />
+              <input type="text" id="proc-filter" class="input" placeholder="Search PID, name, or path..." />
               <button class="btn btn-sm" id="btn-reload-procs">Reload</button>
             </div>
           </div>
-          <div class="selected-banner" id="selected-pid-banner">No process selected. Click a row below or enter PID:
-            <input type="number" id="attach-pid-input" class="input input-pid" placeholder="PID" />
+          <div class="selected-banner" id="selected-pid-banner">
+            <span>Click a process below or enter a PID directly:</span>
+            <input type="number" id="attach-pid-input" class="input input-pid mono" placeholder="PID" />
           </div>
           <div class="picker-table-wrap">
             <table class="tbl tbl-compact">
@@ -131,7 +136,7 @@
             </div>
           </div>
           <div class="form-row">
-            <input type="text" id="driver-name-input" class="input grow" placeholder="Driver basename (e.g. RTCore64.sys)" />
+            <input type="text" id="driver-name-input" class="input grow mono" placeholder="Driver basename (e.g. RTCore64.sys)" />
           </div>
           <div class="picker-table-wrap">
             <table class="tbl tbl-compact">
@@ -146,21 +151,21 @@
           <div class="card">
             <h3>Sensors &amp; Behavioral Hooks</h3>
             <div class="chk-grid">
-              <label class="chk-row"><input type="checkbox" id="opt-inject" checked /> <span>Early-Bird Agent DLL (<code>-i</code> — TLS/HTTP/DNS/OpenSSL)</span></label>
-              <label class="chk-row"><input type="checkbox" id="opt-etw" /> <span>ETW Threat Intelligence (<code>-e</code> — elevates collector to SYSTEM)</span></label>
-              <label class="chk-row"><input type="checkbox" id="opt-low-layers" /> <span>WFP Low Network Layers (<code>-l</code> — IP/MAC packets)</span></label>
-              <label class="chk-row"><input type="checkbox" id="opt-targeted" /> <span>Kernel Targeted Filter (<code>--targeted</code> — lowest overhead)</span></label>
-              <label class="chk-row"><input type="checkbox" id="opt-drop-noisy" checked /> <span>Drop Noisy Queries (<code>--drop-noisy-queries</code>)</span></label>
-              <label class="chk-row"><input type="checkbox" id="opt-stacks" /> <span>Capture User Call Stacks on All Syscalls (<code>--stacks</code>)</span></label>
+              <label class="chk-row"><input type="checkbox" id="opt-inject" checked /> <span>Early-Bird Agent DLL <code class="inline-code">-i</code> — TLS / HTTP / DNS / OpenSSL</span></label>
+              <label class="chk-row"><input type="checkbox" id="opt-etw" /> <span>ETW Threat Intelligence <code class="inline-code">-e</code> — elevates collector to SYSTEM</span></label>
+              <label class="chk-row"><input type="checkbox" id="opt-low-layers" /> <span>WFP Low Network Layers <code class="inline-code">-l</code> — IP / MAC packets</span></label>
+              <label class="chk-row"><input type="checkbox" id="opt-targeted" /> <span>Kernel Targeted Filter <code class="inline-code">--targeted</code> — lowest overhead</span></label>
+              <label class="chk-row"><input type="checkbox" id="opt-drop-noisy" checked /> <span>Drop Noisy Queries <code class="inline-code">--drop-noisy-queries</code></span></label>
+              <label class="chk-row"><input type="checkbox" id="opt-stacks" /> <span>Capture User Call Stacks on All Syscalls <code class="inline-code">--stacks</code></span></label>
             </div>
 
-            <div class="sub-label">Optional Co-Audited Driver (attach/spawn/EDR)</div>
-            <input type="text" id="opt-extra-driver" class="input" placeholder="Optional driver name (e.g. target.sys)" />
+            <div class="sub-label">Optional Co-Audited Driver (attach / spawn / EDR)</div>
+            <input type="text" id="opt-extra-driver" class="input mono" style="width:100%" placeholder="Optional driver name (e.g. target.sys)" />
           </div>
 
           <div class="card">
             <h3>Categories, Exclusions &amp; Storage</h3>
-            <div class="sub-label">Enabled Categories</div>
+            <div class="sub-label" style="margin-top:0">Enabled Categories</div>
             <div class="cat-chips" id="cat-chips">
               <label class="chip"><input type="checkbox" value="KERNEL" checked /> KERNEL</label>
               <label class="chip"><input type="checkbox" value="FILE" checked /> FILE</label>
@@ -173,11 +178,11 @@
             </div>
 
             <div class="sub-label">Excluded Images (comma-separated, up to 14)</div>
-            <input type="text" id="opt-exclude" class="input" value="MsMpEng.exe, SearchIndexer.exe" />
+            <input type="text" id="opt-exclude" class="input mono" style="width:100%" value="MsMpEng.exe, SearchIndexer.exe" />
 
-            <div class="form-row" style="margin-top:10px">
+            <div class="form-row" style="margin-top:12px; flex-wrap:wrap">
               <label class="muted">Disk Budget (MB):</label>
-              <input type="number" id="opt-disk-mb" class="input input-pid" value="512" min="32" max="16384" />
+              <input type="number" id="opt-disk-mb" class="input input-pid mono" value="512" min="32" max="16384" />
               <label class="chk-inline"><input type="checkbox" id="opt-compress" checked /> LZ4</label>
               <label class="chk-inline"><input type="checkbox" id="opt-pcap" checked /> PCAPNG</label>
               <label class="chk-inline"><input type="checkbox" id="opt-analyze" checked /> Auto-Analyze</label>
@@ -186,8 +191,11 @@
         </div>
 
         <div class="launch-footer">
-          <div class="warn-text hidden" id="launch-driver-warn">⚠ Nanga_Core driver is not running. Start Drivers in the top bar before launching.</div>
-          <button class="btn btn-primary btn-lg" id="btn-launch-capture">▶ Launch Capture</button>
+          <div class="driver-gate-banner hidden" id="launch-driver-warn">
+            <span class="warn-text" id="launch-driver-warn-text">⚠ Kernel drivers are not running. Start drivers to enable capture.</span>
+            <button class="btn btn-xs btn-success" id="btn-inline-start-drv">Start Drivers</button>
+          </div>
+          <button class="btn btn-primary btn-lg" id="btn-launch-capture" disabled>▶ Launch Capture</button>
         </div>
       </section>
 
@@ -197,7 +205,10 @@
           <div class="live-status-left">
             <span class="pulse-dot"></span>
             <div>
-              <div class="live-phase" id="live-phase-title">CAPTURING</div>
+              <div class="live-phase-row">
+                <span class="live-phase" id="live-phase-title">CAPTURING</span>
+                <span class="live-timer mono" id="live-elapsed">00:00</span>
+              </div>
               <div class="muted" id="live-phase-detail">Streaming telemetry from kernel ring buffer...</div>
             </div>
           </div>
@@ -211,7 +222,7 @@
           <div class="kpi"><div class="kpi-label">Events / sec</div><div class="kpi-val cyan" id="kpi-eps">0</div></div>
           <div class="kpi"><div class="kpi-label">Total Drained</div><div class="kpi-val" id="kpi-events">0</div></div>
           <div class="kpi"><div class="kpi-label">Ring Drops</div><div class="kpi-val" id="kpi-drops">0</div></div>
-          <div class="kpi"><div class="kpi-label">Tracked PIDs</div><div class="kpi-val" id="kpi-pids">0</div></div>
+          <div class="kpi"><div class="kpi-label">Running / Exited</div><div class="kpi-val sm" id="kpi-pids">0 / 0</div></div>
           <div class="kpi"><div class="kpi-label">Live Alerts</div><div class="kpi-val red" id="kpi-alerts">0</div></div>
           <div class="kpi"><div class="kpi-label">Agents / Dumps / Disk</div><div class="kpi-val sm" id="kpi-misc">0 / 0 / 0 MB</div></div>
         </div>
@@ -219,21 +230,42 @@
         <div class="card">
           <div class="card-head">
             <h3>Throughput (Events / sec — 4 Hz)</h3>
-            <span class="muted" id="live-run-dir"></span>
+            <span class="muted mono" id="live-run-dir"></span>
           </div>
-          <svg id="eps-sparkline" viewBox="0 0 600 90" preserveAspectRatio="none" class="sparkline">
+          <svg id="eps-sparkline" viewBox="0 0 600 84" preserveAspectRatio="none" class="sparkline">
             <polyline id="eps-poly" fill="none" stroke="#38bdf8" stroke-width="2" points="" />
           </svg>
         </div>
 
-        <div class="grid-2">
+        <div class="live-grid">
           <div class="card">
-            <div class="card-head"><h3>Live Behavioral Alerts</h3><span class="muted" id="live-alert-count">0</span></div>
-            <div class="scroll-box" id="live-alerts-box"><div class="empty-hint">Waiting for behavioral triggers...</div></div>
+            <div class="card-head">
+              <div>
+                <h3>Live Process Activity &amp; Relationships</h3>
+                <div class="live-summary-pills" id="live-proc-summary"></div>
+              </div>
+              <div class="filter-pills" id="live-proc-filters">
+                <button class="fpill active" data-lfilter="all">All</button>
+                <button class="fpill" data-lfilter="running">Running</button>
+                <button class="fpill" data-lfilter="exited">Exited</button>
+                <button class="fpill" data-lfilter="child">Children</button>
+                <button class="fpill" data-lfilter="injected">Injected</button>
+                <button class="fpill" data-lfilter="interacted">Interacted</button>
+              </div>
+            </div>
+            <div class="scroll-box tall-live" id="live-procs-box">
+              <div class="empty-hint">Waiting for process events...</div>
+            </div>
           </div>
+
           <div class="card">
-            <div class="card-head"><h3>Live Tracked Processes</h3><span class="muted" id="live-proc-count">0</span></div>
-            <div class="scroll-box" id="live-procs-box"><div class="empty-hint">Waiting for process events...</div></div>
+            <div class="card-head">
+              <h3>Live Behavioral Alerts</h3>
+              <span class="count-badge red-bg" id="live-alert-count">0</span>
+            </div>
+            <div class="scroll-box tall-live" id="live-alerts-box">
+              <div class="empty-hint">Waiting for behavioral triggers...</div>
+            </div>
           </div>
         </div>
       </section>
@@ -245,13 +277,13 @@
             <div class="verdict-badge" id="sess-verdict">BENIGN</div>
             <div>
               <h1 id="sess-name">Session</h1>
-              <div class="muted" id="sess-meta"></div>
+              <div class="muted mono" id="sess-meta"></div>
             </div>
           </div>
           <div class="session-actions">
-            <button class="btn btn-sm btn-primary" id="btn-open-report">Open report.html</button>
-            <button class="btn btn-sm" id="btn-open-wireshark">Wireshark (PCAPNG)</button>
-            <button class="btn btn-sm" id="btn-open-folder">Open Folder</button>
+            <button class="btn btn-sm btn-primary" id="btn-open-report">Open Report</button>
+            <button class="btn btn-sm" id="btn-open-wireshark">Wireshark</button>
+            <button class="btn btn-sm" id="btn-open-folder">Folder</button>
             <button class="btn btn-sm" id="btn-reanalyze">Re-Analyze</button>
             <button class="btn btn-sm btn-danger" id="btn-delete-session">Delete</button>
           </div>
@@ -259,7 +291,7 @@
 
         <div class="tabs" id="session-tabs">
           <button class="tab active" data-tab="overview">Overview &amp; MITRE</button>
-          <button class="tab" data-tab="processes">Processes</button>
+          <button class="tab" data-tab="processes">Process Graph &amp; Tree</button>
           <button class="tab" data-tab="timeline">Timeline (SQLite)</button>
           <button class="tab" data-tab="diff">Artifact Diff</button>
           <button class="tab" data-tab="network">Network &amp; HTTP</button>
@@ -268,15 +300,30 @@
           <button class="tab" data-tab="sql">SQL Console</button>
         </div>
 
+        <!-- Global Excluded Processes Filter Bar (visible whenever 1+ PIDs are excluded) -->
+        <div class="excl-bar hidden" id="excl-bar">
+          <div class="excl-bar-left">
+            <span class="excl-label">Excluded from analysis:</span>
+            <div class="excl-chips" id="excl-chips"></div>
+          </div>
+          <button class="btn btn-xs" id="btn-clear-exclusions">Include All</button>
+        </div>
+
         <!-- TAB: OVERVIEW & MITRE -->
         <div class="tab-panel" id="tab-overview">
           <div class="kpi-grid" id="ov-kpis"></div>
           <div class="card">
-            <div class="card-head"><h3>MITRE ATT&amp;CK Heatmap</h3><span class="muted">Detected techniques mapped from alerts &amp; kernel syscalls</span></div>
+            <div class="card-head">
+              <h3>MITRE ATT&amp;CK Heatmap</h3>
+              <span class="muted">Detected techniques mapped from alerts &amp; kernel syscalls</span>
+            </div>
             <div class="mitre-grid" id="ov-mitre"></div>
           </div>
           <div class="card">
-            <div class="card-head"><h3>Behavioral Alerts</h3><span class="muted" id="ov-alert-cnt">0</span></div>
+            <div class="card-head">
+              <h3>Behavioral Alerts</h3>
+              <span class="muted" id="ov-alert-cnt">0</span>
+            </div>
             <div class="table-wrap">
               <table class="tbl">
                 <thead><tr><th>Severity</th><th>Rule</th><th>MITRE</th><th>PID</th><th>Image</th><th>Detail</th></tr></thead>
@@ -286,16 +333,67 @@
           </div>
         </div>
 
-        <!-- TAB: PROCESSES -->
+        <!-- TAB: PROCESS GRAPH & IDENTITY -->
         <div class="tab-panel hidden" id="tab-processes">
+          <div class="card graph-card">
+            <div class="graph-toolbar">
+              <div class="graph-toolbar-left">
+                <h3>Process Relationship Graph</h3>
+                <div class="graph-legend">
+                  <label class="legend-chk"><input type="checkbox" id="gr-show-child" checked /><span class="leg-line leg-child"></span> Parent → Child</label>
+                  <label class="legend-chk"><input type="checkbox" id="gr-show-injected" checked /><span class="leg-line leg-injected"></span> Injected Into</label>
+                  <label class="legend-chk"><input type="checkbox" id="gr-show-interacted" checked /><span class="leg-line leg-interacted"></span> Interacted With</label>
+                  <label class="legend-chk"><input type="checkbox" id="gr-hide-excluded" /> Hide Excluded</label>
+                </div>
+              </div>
+              <div class="graph-toolbar-right">
+                <button class="btn btn-xs" id="gr-zoom-out" title="Zoom out">−</button>
+                <span class="mono muted" id="gr-zoom-label">100%</span>
+                <button class="btn btn-xs" id="gr-zoom-in" title="Zoom in">+</button>
+                <button class="btn btn-xs" id="gr-fit" title="Fit graph to view">Fit</button>
+              </div>
+            </div>
+            <div class="graph-split">
+              <div class="graph-viewport" id="graph-viewport">
+                <svg id="proc-graph-svg" class="graph-svg"></svg>
+                <div class="graph-empty hidden" id="graph-empty">No process graph data available for this session.</div>
+              </div>
+              <div class="graph-inspector" id="graph-inspector">
+                <div class="empty-hint">Click any process node to inspect its identity, relationships (children, injections, interactions), filter the timeline, or exclude it from analysis.</div>
+              </div>
+            </div>
+          </div>
+
           <div class="card">
             <div class="card-head">
-              <h3>Process Identity &amp; Tree</h3>
-              <input type="text" id="sess-proc-filter" class="input" placeholder="Filter image, signer, SHA-256..." />
+              <div class="form-row compact" style="flex-wrap:wrap">
+                <h3>Process Identity Table</h3>
+                <div class="filter-pills" id="sess-proc-role-filters">
+                  <button class="fpill active" data-rfilter="all">All</button>
+                  <button class="fpill" data-rfilter="root">Root</button>
+                  <button class="fpill" data-rfilter="child">Children</button>
+                  <button class="fpill" data-rfilter="injected">Injected</button>
+                  <button class="fpill" data-rfilter="interacted">Interacted</button>
+                </div>
+              </div>
+              <input type="text" id="sess-proc-filter" class="input" placeholder="Filter image, PID, signer, SHA-256..." />
             </div>
             <div class="table-wrap">
-              <table class="tbl">
-                <thead><tr><th>PID</th><th>PPID</th><th>Image</th><th>Signed / Signer</th><th>Integrity</th><th>Privileges</th><th>SHA-256</th><th>Command Line</th></tr></thead>
+              <table class="tbl tbl-compact">
+                <thead>
+                  <tr>
+                    <th>PID</th>
+                    <th>PPID</th>
+                    <th>Image</th>
+                    <th>Role</th>
+                    <th>State</th>
+                    <th>Events / Alerts</th>
+                    <th>Signed / Signer</th>
+                    <th>Integrity</th>
+                    <th>Command Line</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
                 <tbody id="sess-procs-body"></tbody>
               </table>
             </div>
@@ -319,17 +417,18 @@
                 <option value="AGENT">AGENT</option>
                 <option value="TLS">TLS</option>
               </select>
-              <input type="number" id="tl-pid" class="input input-pid" placeholder="PID" />
+              <input type="number" id="tl-pid" class="input input-pid mono" placeholder="PID" />
               <input type="text" id="tl-search" class="input grow" placeholder="Search event, image, path, params..." />
               <label class="chk-inline"><input type="checkbox" id="tl-evasion" /> Evasion Only</label>
               <label class="chk-inline"><input type="checkbox" id="tl-remote" /> Remote Only</label>
               <button class="btn btn-sm btn-primary" id="tl-apply">Filter</button>
+              <button class="btn btn-sm" id="tl-reset" title="Clear timeline filters">Reset</button>
             </div>
             <div class="pager-bar">
               <span class="muted" id="tl-status">0 events</span>
               <div class="form-row compact">
                 <button class="btn btn-xs" id="tl-prev">◀ Prev</button>
-                <span id="tl-page">Page 1</span>
+                <span class="mono muted" id="tl-page">Page 1</span>
                 <button class="btn btn-xs" id="tl-next">Next ▶</button>
               </div>
             </div>

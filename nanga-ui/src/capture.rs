@@ -309,6 +309,12 @@ impl CaptureManager {
                                 "process" => {
                                     let _ = app.emit("nanga://process", &val);
                                 }
+                                "process_exit" => {
+                                    let _ = app.emit("nanga://process-exit", &val);
+                                }
+                                "relation" => {
+                                    let _ = app.emit("nanga://relation", &val);
+                                }
                                 "phase" => {
                                     let ph = val
                                         .get("phase")

@@ -40,6 +40,26 @@ static NangaProcEnricher g_ProcEnricher;
 static NangaUiChannel    g_UiChannel;
 static volatile LONG64   g_TotalDrainedEvents = 0;
 
+static CRITICAL_SECTION          g_UiLiveLock;
+static bool                      g_UiLiveLockInit = false;
+static std::unordered_set<DWORD> g_UiLiveTreePids;
+static std::unordered_set<DWORD> g_UiLiveActivePids;
+static std::unordered_set<DWORD> g_UiLiveExitedPids;
+static std::unordered_set<std::string> g_UiSentRelations;
+static DWORD                     g_UiRootPid = 0;
+
+static bool IsProcessStillAlive(DWORD pid) {
+    if (pid <= 4) return true;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        return (GetLastError() == ERROR_ACCESS_DENIED);
+    }
+    DWORD code = 0;
+    bool alive = (GetExitCodeProcess(h, &code) && code == STILL_ACTIVE);
+    CloseHandle(h);
+    return alive;
+}
+
 static void OnLiveDetectorAlert(const NangaAlert& a) {
     g_UiChannel.SendAlert(a.timestamp, a.pid, a.targetPid, a.severity, a.rule, a.image, a.detail);
 }
@@ -3390,9 +3410,39 @@ static DWORD WINAPI DrainThread(LPVOID lpParam) {
                     std::string childImg = ImageBytesToString(e.TargetImageName);
                     std::string cmdline((const char*)e.DataPayload);
                     g_ProcEnricher.RecordSpawnMetadata(childPid, declPpid, realPpid, spoofed, childImg, cmdline, wow);
-                    g_UiChannel.SendProcess(childPid, declPpid, childImg);
+                    bool shouldEmit = (g_EdrMode != FALSE) || (g_UiRootPid == 0) || (childPid == g_UiRootPid);
+                    if (g_UiLiveLockInit) {
+                        EnterCriticalSection(&g_UiLiveLock);
+                        if (!shouldEmit && (g_UiLiveTreePids.count(declPpid) || (realPpid && g_UiLiveTreePids.count(realPpid)))) {
+                            shouldEmit = true;
+                        }
+                        if (shouldEmit && childPid > 4) {
+                            g_UiLiveTreePids.insert(childPid);
+                            if (!g_UiLiveExitedPids.count(childPid)) g_UiLiveActivePids.insert(childPid);
+                        }
+                        LeaveCriticalSection(&g_UiLiveLock);
+                    }
+                    if (shouldEmit && childPid > 4) {
+                        const char* role = (childPid == g_UiRootPid) ? "root" : "child";
+                        g_UiChannel.SendProcess(childPid, declPpid, childImg, role, cmdline, spoofed, realPpid);
+                    }
                     if (childPid > 4) {
                         SubmitDumpRequest(DUMP_ENRICH_PID, childPid, 0, 0, e.Timestamp.QuadPart, 0, childImg);
+                    }
+                } else if (rawSSN == 0x889) {
+                    DWORD exitPid = (DWORD)e.Param1;
+                    if (exitPid > 4 && g_UiLiveLockInit) {
+                        bool notifyExit = false;
+                        EnterCriticalSection(&g_UiLiveLock);
+                        bool wasActive = g_UiLiveActivePids.erase(exitPid) > 0;
+                        bool inTree    = g_UiLiveTreePids.count(exitPid) > 0;
+                        if ((wasActive || inTree || g_EdrMode) && g_UiLiveExitedPids.insert(exitPid).second) {
+                            notifyExit = true;
+                        }
+                        LeaveCriticalSection(&g_UiLiveLock);
+                        if (notifyExit) {
+                            g_UiChannel.SendProcessExit(exitPid, ImageBytesToString(e.ImageName));
+                        }
                     }
                 } else if (g_Map_NtWriteVM && rawSSN == g_Map_NtWriteVM &&
                     e.TargetProcessId && e.TargetProcessId != e.ProcessId) {
@@ -3411,6 +3461,57 @@ static DWORD WINAPI DrainThread(LPVOID lpParam) {
                     if (e.DataPayload[0] != 0) {
                         SubmitDumpRequest(DUMP_FILE_DELETE, e.ProcessId, 0, 0, e.Timestamp.QuadPart, lid,
                                           std::string((const char*)e.DataPayload));
+                    }
+                }
+
+                // Real-time cross-process relationship streaming (injected vs interacted)
+                if (g_UiChannel.IsConnected() && g_UiLiveLockInit &&
+                    e.TargetProcessId > 4 && e.ProcessId > 4 && e.TargetProcessId != e.ProcessId &&
+                    rawSSN != 0x888 && rawSSN != 0x889) {
+                    const char* relKind = nullptr;
+                    const char* apiName = nullptr;
+                    if (g_Map_NtWriteVM && rawSSN == g_Map_NtWriteVM)               { relKind = "injected";   apiName = "NtWriteVirtualMemory"; }
+                    else if (g_Map_NtCreateThreadEx && rawSSN == g_Map_NtCreateThreadEx) { relKind = "injected"; apiName = "NtCreateThreadEx"; }
+                    else if (g_Map_NtQueueApc && rawSSN == g_Map_NtQueueApc)        { relKind = "injected";   apiName = "NtQueueApcThread"; }
+                    else if (g_Map_NtSetCtx && rawSSN == g_Map_NtSetCtx)            { relKind = "injected";   apiName = "NtSetContextThread"; }
+                    else if (g_Map_NtMapView && rawSSN == g_Map_NtMapView)          { relKind = "injected";   apiName = "NtMapViewOfSection"; }
+                    else if (g_Map_NtAllocVM && rawSSN == g_Map_NtAllocVM)          { relKind = "injected";   apiName = "NtAllocateVirtualMemory"; }
+                    else if (g_Map_NtProtectVM && rawSSN == g_Map_NtProtectVM)      { relKind = "injected";   apiName = "NtProtectVirtualMemory"; }
+                    else if (g_Map_NtUnmapView && rawSSN == g_Map_NtUnmapView)      { relKind = "injected";   apiName = "NtUnmapViewOfSection"; }
+                    else if (g_Map_NtOpenProcess && rawSSN == g_Map_NtOpenProcess)  { relKind = "interacted"; apiName = "NtOpenProcess"; }
+                    else if (g_Map_NtReadVM && rawSSN == g_Map_NtReadVM)            { relKind = "interacted"; apiName = "NtReadVirtualMemory"; }
+                    else if (g_Map_NtDupObj && rawSSN == g_Map_NtDupObj)            { relKind = "interacted"; apiName = "NtDuplicateObject"; }
+                    else if (g_Map_NtTerminateProcess && rawSSN == g_Map_NtTerminateProcess) { relKind = "interacted"; apiName = "NtTerminateProcess"; }
+                    else if (g_Map_NtSuspend && rawSSN == g_Map_NtSuspend)          { relKind = "interacted"; apiName = "NtSuspendThread"; }
+                    else if (g_Map_NtResume && rawSSN == g_Map_NtResume)            { relKind = "interacted"; apiName = "NtResumeThread"; }
+                    else if (g_Map_NtOpenProcessToken && rawSSN == g_Map_NtOpenProcessToken) { relKind = "interacted"; apiName = "NtOpenProcessToken"; }
+                    else if (g_Map_NtOpenProcessTokenEx && rawSSN == g_Map_NtOpenProcessTokenEx) { relKind = "interacted"; apiName = "NtOpenProcessTokenEx"; }
+                    else if (g_Map_NtQueryInfoProcess && rawSSN == g_Map_NtQueryInfoProcess) { relKind = "interacted"; apiName = "NtQueryInformationProcess"; }
+                    else if (g_Map_NtSetInfoProcess && rawSSN == g_Map_NtSetInfoProcess) { relKind = "interacted"; apiName = "NtSetInformationProcess"; }
+
+                    if (relKind && apiName) {
+                        bool emitRel = false;
+                        EnterCriticalSection(&g_UiLiveLock);
+                        bool relevant = (g_EdrMode != FALSE) || (g_UiRootPid == 0) ||
+                                        (g_UiLiveTreePids.count(e.ProcessId) > 0);
+                        if (relevant) {
+                            std::string key = std::to_string(e.ProcessId) + ":" +
+                                              std::to_string(e.TargetProcessId) + ":" +
+                                              relKind + ":" + apiName;
+                            if (g_UiSentRelations.size() < 4096 && g_UiSentRelations.insert(key).second) {
+                                emitRel = true;
+                                if (!g_UiLiveExitedPids.count(e.TargetProcessId)) {
+                                    g_UiLiveActivePids.insert(e.TargetProcessId);
+                                }
+                            }
+                        }
+                        LeaveCriticalSection(&g_UiLiveLock);
+                        if (emitRel) {
+                            std::string srcImg = ImageBytesToString(e.ImageName);
+                            std::string dstImg = ImageBytesToString(e.TargetImageName);
+                            if (dstImg.empty()) dstImg = FetchImageFromOs(e.TargetProcessId);
+                            g_UiChannel.SendProcessRelation(e.ProcessId, srcImg, e.TargetProcessId, dstImg, relKind, apiName);
+                        }
                     }
                 }
             }
@@ -4012,6 +4113,13 @@ int main(int argc, char* argv[]) {
     // injection without losing kernel events.
     InitializeCriticalSection(&g_ProcImagesLock);
     g_ProcImagesLockInit = TRUE;
+    InitializeCriticalSection(&g_UiLiveLock);
+    g_UiLiveLockInit = true;
+    g_UiRootPid = (!g_EdrMode && targetPid > 4) ? targetPid : 0;
+    if (g_UiRootPid) {
+        g_UiLiveTreePids.insert(g_UiRootPid);
+        g_UiLiveActivePids.insert(g_UiRootPid);
+    }
     g_DrainExit = FALSE;
     g_hDrainThread = CreateThread(NULL, 0, DrainThread, buf, 0, NULL);
     if (!g_hDrainThread) {
@@ -4049,10 +4157,13 @@ int main(int argc, char* argv[]) {
 
     g_UiChannel.SendPhase("CAPTURING", g_DumpDir, g_EdrMode ? "EDR System-Wide" : ("PID " + std::to_string(targetPid)));
     if (!g_EdrMode && targetPid > 4) {
-        g_UiChannel.SendProcess(targetPid, 0, FetchImageFromOs(targetPid));
+        std::string rootImg = FetchImageFromOs(targetPid);
+        if (rootImg.empty() && spawnMode) rootImg = BasenameFromCmdline(spawnCmdLine);
+        g_UiChannel.SendProcess(targetPid, 0, rootImg, "root", spawnMode ? spawnCmdLine : "");
     }
 
     ULONGLONG lastUiStatsTick = GetTickCount64();
+    ULONGLONG lastLivenessTick = GetTickCount64();
     uint64_t lastUiEvents = 0;
 
     while (g_KeepRunning) {
@@ -4086,6 +4197,32 @@ int main(int argc, char* argv[]) {
                     (long)buf->DriverAuditStatus, g_BinWriter.TotalDiskBytes());
                 lastUiEvents = curEv;
                 lastUiStatsTick = nowTick;
+            }
+            // Poll OS liveness every 750ms so any exited process (e.g. root target exiting
+            // quickly while spawned children remain running) flips to EXITED in real time.
+            if (g_UiLiveLockInit && nowTick - lastLivenessTick >= 750) {
+                lastLivenessTick = nowTick;
+                std::vector<DWORD> activeSnap;
+                EnterCriticalSection(&g_UiLiveLock);
+                activeSnap.assign(g_UiLiveActivePids.begin(), g_UiLiveActivePids.end());
+                LeaveCriticalSection(&g_UiLiveLock);
+
+                std::vector<DWORD> newlyExited;
+                for (DWORD pid : activeSnap) {
+                    if (!IsProcessStillAlive(pid)) {
+                        newlyExited.push_back(pid);
+                    }
+                }
+                if (!newlyExited.empty()) {
+                    EnterCriticalSection(&g_UiLiveLock);
+                    for (DWORD pid : newlyExited) {
+                        g_UiLiveActivePids.erase(pid);
+                        if (g_UiLiveExitedPids.insert(pid).second) {
+                            g_UiChannel.SendProcessExit(pid);
+                        }
+                    }
+                    LeaveCriticalSection(&g_UiLiveLock);
+                }
             }
         }
 
