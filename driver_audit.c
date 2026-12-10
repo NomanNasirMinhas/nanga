@@ -34,6 +34,7 @@ static const UCHAR g_DaHookedMajors[7] = {
 // ---------------------------------------------------------------------------
 typedef struct _DRIVER_AUDIT_TARGET {
     volatile LONG   Active;      // 1 = populated & dispatch hooks installed
+    EX_RUNDOWN_REF  Rundown;     // protects hot-path DriverAuditDispatch against teardown/eviction
     ULONG_PTR       ImageBase;
     ULONG           ImageSize;
     UCHAR           ShortName[MAX_IMAGE_NAME];
@@ -47,6 +48,7 @@ typedef struct _DRIVER_AUDIT_TARGET {
 
 static DRIVER_AUDIT_TARGET g_AuditTargets[MAX_TRACKED_DRIVERS];
 static volatile LONG       g_AuditActiveCount = 0;
+static FAST_MUTEX          g_DaTargetsLock;
 
 typedef struct _DA_PENDING {
     CHAR   Name[MAX_DRIVER_NAME];
@@ -88,27 +90,34 @@ static PVOID  g_DaWorkerThreadObj = NULL;
 static BOOLEAN g_DaLoadImageRegistered = FALSE;
 
 // ---------------------------------------------------------------------------
-// Per-CPU mutex-free ring claim/commit (DISPATCH_LEVEL safe).
+// Per-CPU mutex-free ring claim/commit (DISPATCH_LEVEL safe, rundown guarded).
+// Every non-NULL return from DaClaim MUST be paired with DaCommit.
 // ---------------------------------------------------------------------------
 static PSYSCALL_LOG_ENTRY DaClaim(PULONG outSeq)
 {
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-    if (!logBuf || !logBuf->CaptureEnabled) return NULL;
-    if (!(logBuf->Policy.CategoryMask & NANGA_CAT_DRIVER)) return NULL;
+    PSYSCALL_LOG_BUFFER logBuf = NangaAcquireRing();
+    if (!logBuf) return NULL;
+    if (!logBuf->CaptureEnabled || !(logBuf->Policy.CategoryMask & NANGA_CAT_DRIVER)) {
+        NangaReleaseRing();
+        return NULL;
+    }
     ULONG callerPid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
     ULONG inj = logBuf->InjectorPid;
-    if (inj && callerPid == inj) return NULL;
+    if (inj && callerPid == inj) {
+        NangaReleaseRing();
+        return NULL;
+    }
 
     UCHAR img[MAX_IMAGE_NAME] = { 0 };
-    __try {
-        PCHAR pImg = PsGetProcessImageFileName(PsGetCurrentProcess());
-        if (pImg && pImg[0]) {
-            ULONG i = 0;
-            while (i < MAX_IMAGE_NAME - 1 && pImg[i]) { img[i] = (UCHAR)pImg[i]; i++; }
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    PCHAR pImg = PsGetProcessImageFileName(PsGetCurrentProcess());
+    if (pImg && pImg[0]) {
+        ULONG i = 0;
+        while (i < MAX_IMAGE_NAME - 1 && pImg[i]) { img[i] = (UCHAR)pImg[i]; i++; }
+    }
 
-    return NangaClaimEntry(logBuf, callerPid, 0, img, outSeq);
+    PSYSCALL_LOG_ENTRY e = NangaClaimEntry(logBuf, callerPid, 0, img, outSeq);
+    if (!e) NangaReleaseRing();
+    return e;
 }
 
 static VOID DaStampTargetName(PSYSCALL_LOG_ENTRY e, const DRIVER_AUDIT_TARGET* t)
@@ -122,6 +131,7 @@ static VOID DaCommit(PSYSCALL_LOG_ENTRY e, ULONG ssn, NTSTATUS status, ULONG seq
     if (!e) return;
     e->Returns.ResultStatus = (ULONG64)status;
     NangaCommitEntry(e, ssn, seq);
+    NangaReleaseRing();
 }
 
 // ---------------------------------------------------------------------------
@@ -297,14 +307,14 @@ NTKERNELAPI NTSTATUS ObReferenceObjectByName(
 static PVOID DaKldrDllBase(PVOID driverSection, PULONG sizeOut)
 {
     PVOID base = NULL;
-    if (!driverSection || !MmIsAddressValid(driverSection)) return NULL;
-    __try {
-        PUCHAR p = (PUCHAR)driverSection;
-        if (MmIsAddressValid(p + g_OffKldrDllBase) && MmIsAddressValid(p + g_OffKldrSize)) {
-            base = *(PVOID*)(p + g_OffKldrDllBase);
-            if (sizeOut) *sizeOut = *(ULONG*)(p + g_OffKldrSize);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) { base = NULL; }
+    if (!driverSection) return NULL;
+    PUCHAR p = (PUCHAR)driverSection;
+    if (!SafeCopyKernel(&base, p + g_OffKldrDllBase, sizeof(base))) return NULL;
+    if (sizeOut) {
+        ULONG sz = 0;
+        if (SafeCopyKernel(&sz, p + g_OffKldrSize, sizeof(sz))) *sizeOut = sz;
+        else *sizeOut = 0;
+    }
     return base;
 }
 
@@ -414,28 +424,42 @@ static PDRIVER_OBJECT DaFindDriverObjectByServiceName(const CHAR* serviceName)
 }
 
 // ---------------------------------------------------------------------------
-// Device names (cached at PASSIVE_LEVEL).
+// Device names (cached at PASSIVE_LEVEL via IoEnumerateDeviceObjectList).
 // ---------------------------------------------------------------------------
 static VOID DaCaptureDeviceNames(DRIVER_AUDIT_TARGET* t)
 {
     t->DeviceCount = 0;
-    PDEVICE_OBJECT dev = NULL;
-    if (!t->DriverObject || !MmIsAddressValid(t->DriverObject)) return;
-    dev = t->DriverObject->DeviceObject;
+    if (!t->DriverObject || KeGetCurrentIrql() != PASSIVE_LEVEL) return;
 
-    ULONG guard = 0;
-    while (dev && MmIsAddressValid(dev) && guard++ < 16 && t->DeviceCount < DA_MAX_DEVICES) {
-        UCHAR buf[sizeof(OBJECT_NAME_INFORMATION) + DA_DEVICE_NAME_MAX * sizeof(WCHAR)];
-        ULONG retLen = 0;
-        NTSTATUS st = ObQueryNameString(dev, (POBJECT_NAME_INFORMATION)buf,
-                                        sizeof(buf), &retLen);
+    PDEVICE_OBJECT devList[DA_MAX_DEVICES];
+    RtlZeroMemory(devList, sizeof(devList));
+    ULONG actualCount = 0;
+    NTSTATUS enumSt = IoEnumerateDeviceObjectList(t->DriverObject, devList, sizeof(devList), &actualCount);
+    if (!NT_SUCCESS(enumSt) && enumSt != STATUS_BUFFER_TOO_SMALL) return;
+
+    ULONG count = actualCount;
+    if (count > DA_MAX_DEVICES) count = DA_MAX_DEVICES;
+
+    PUCHAR buf = (PUCHAR)ExAllocatePoolWithTag(
+        NonPagedPoolNx, sizeof(OBJECT_NAME_INFORMATION) + DA_DEVICE_NAME_MAX * sizeof(WCHAR), DA_POOL_TAG);
+
+    for (ULONG idx = 0; idx < count; idx++) {
+        PDEVICE_OBJECT dev = devList[idx];
+        if (!dev) continue;
         UCHAR* dst = t->DeviceNames[t->DeviceCount];
         RtlZeroMemory(dst, DA_DEVICE_NAME_MAX);
-        if (NT_SUCCESS(st)) {
-            OBJECT_NAME_INFORMATION* ni = (OBJECT_NAME_INFORMATION*)buf;
-            ULONG len = ni->Name.Length / sizeof(WCHAR);
-            if (len > DA_DEVICE_NAME_MAX - 1) len = DA_DEVICE_NAME_MAX - 1;
-            for (ULONG i = 0; i < len; i++) dst[i] = (UCHAR)ni->Name.Buffer[i];
+        if (buf) {
+            ULONG retLen = 0;
+            NTSTATUS st = ObQueryNameString(dev, (POBJECT_NAME_INFORMATION)buf,
+                sizeof(OBJECT_NAME_INFORMATION) + DA_DEVICE_NAME_MAX * sizeof(WCHAR), &retLen);
+            if (NT_SUCCESS(st)) {
+                OBJECT_NAME_INFORMATION* ni = (OBJECT_NAME_INFORMATION*)buf;
+                if (ni->Name.Buffer && ni->Name.Length > 0) {
+                    ULONG len = ni->Name.Length / sizeof(WCHAR);
+                    if (len > DA_DEVICE_NAME_MAX - 1) len = DA_DEVICE_NAME_MAX - 1;
+                    for (ULONG i = 0; i < len; i++) dst[i] = (UCHAR)ni->Name.Buffer[i];
+                }
+            }
         }
         if (!dst[0]) {
             const UCHAR* src = t->ShortName;
@@ -443,14 +467,18 @@ static VOID DaCaptureDeviceNames(DRIVER_AUDIT_TARGET* t)
         }
         t->DeviceObjects[t->DeviceCount] = dev;
         t->DeviceCount++;
-        dev = dev->NextDevice;
+        ObDereferenceObject(dev);
     }
+
+    if (buf) ExFreePoolWithTag(buf, DA_POOL_TAG);
 }
 
 static VOID DaCopyDeviceName(const DRIVER_AUDIT_TARGET* t, PDEVICE_OBJECT dev, PUCHAR out)
 {
     if (!t || !dev || !out) return;
-    for (ULONG i = 0; i < t->DeviceCount; i++) {
+    ULONG cnt = t->DeviceCount;
+    if (cnt > DA_MAX_DEVICES) cnt = DA_MAX_DEVICES;
+    for (ULONG i = 0; i < cnt; i++) {
         if (t->DeviceObjects[i] == dev) {
             RtlCopyMemory(out, t->DeviceNames[i], DA_DEVICE_NAME_MAX);
             return;
@@ -465,12 +493,18 @@ static NTSTATUS DriverAuditDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 static VOID DaInstallInlineHooks(VOID);
 static VOID DaRestoreInlineHooks(VOID);
 
-static DRIVER_AUDIT_TARGET* DaFindTargetByDriverObject(PDRIVER_OBJECT drvObj)
+static DRIVER_AUDIT_TARGET* DaAcquireTargetByDriverObject(PDRIVER_OBJECT drvObj)
 {
     if (!drvObj || g_AuditActiveCount == 0) return NULL;
     for (ULONG i = 0; i < MAX_TRACKED_DRIVERS; i++) {
-        if (g_AuditTargets[i].Active && g_AuditTargets[i].DriverObject == drvObj) {
-            return &g_AuditTargets[i];
+        DRIVER_AUDIT_TARGET* t = &g_AuditTargets[i];
+        if (t->Active && t->DriverObject == drvObj) {
+            if (ExAcquireRundownProtection(&t->Rundown)) {
+                if (t->Active && t->DriverObject == drvObj) {
+                    return t;
+                }
+                ExReleaseRundownProtection(&t->Rundown);
+            }
         }
     }
     return NULL;
@@ -479,24 +513,43 @@ static DRIVER_AUDIT_TARGET* DaFindTargetByDriverObject(PDRIVER_OBJECT drvObj)
 static VOID DaInstallDispatchHooks(DRIVER_AUDIT_TARGET* t)
 {
     if (!t || !t->DriverObject) return;
+    // Publish SavedDispatch, Active, and Rundown BEFORE writing DriverAuditDispatch
+    // into MajorFunction[] so any concurrent IRP immediately sees a valid target slot.
     for (ULONG i = 0; i < DA_HOOKED_MAJOR_COUNT; i++) {
         ULONG major = g_DaHookedMajors[i];
-        t->SavedDispatch[i] = (PDRIVER_DISPATCH)
+        t->SavedDispatch[i] = t->DriverObject->MajorFunction[major];
+    }
+    ExInitializeRundownProtection(&t->Rundown);
+    InterlockedExchange(&t->Active, 1);
+    InterlockedIncrement(&g_AuditActiveCount);
+    MemoryBarrier();
+
+    for (ULONG i = 0; i < DA_HOOKED_MAJOR_COUNT; i++) {
+        ULONG major = g_DaHookedMajors[i];
+        PDRIVER_DISPATCH prev = (PDRIVER_DISPATCH)
             InterlockedExchangePointer((PVOID volatile*)&t->DriverObject->MajorFunction[major],
                                        (PVOID)DriverAuditDispatch);
+        if (prev && prev != DriverAuditDispatch) {
+            t->SavedDispatch[i] = prev;
+        }
     }
-    InterlockedExchange(&t->Active, 1);
 }
 
 static VOID DaRestoreDispatchHooks(DRIVER_AUDIT_TARGET* t)
 {
     if (!t || !t->DriverObject) return;
-    InterlockedExchange(&t->Active, 0);
+    // Restore original MajorFunction[] entries FIRST so no new IRPs enter DriverAuditDispatch.
     for (ULONG i = 0; i < DA_HOOKED_MAJOR_COUNT; i++) {
         ULONG major = g_DaHookedMajors[i];
         InterlockedCompareExchangePointer(
             (PVOID volatile*)&t->DriverObject->MajorFunction[major],
             (PVOID)t->SavedDispatch[i], (PVOID)DriverAuditDispatch);
+    }
+    MemoryBarrier();
+    // Wait for every in-flight DriverAuditDispatch holding this slot to finish before clearing/zeroing.
+    if (t->Active) {
+        ExWaitForRundownProtectionRelease(&t->Rundown);
+        InterlockedExchange(&t->Active, 0);
     }
 }
 
@@ -505,6 +558,7 @@ static VOID DaRestoreDispatchHooks(DRIVER_AUDIT_TARGET* t)
 static NTSTATUS DaAsyncIoctlCompletion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PVOID Context)
 {
     PDA_IRP_CTX ctx = (PDA_IRP_CTX)Context;
+    NTSTATUS ret = STATUS_CONTINUE_COMPLETION;
     if (ctx) {
         ULONG seq = 0;
         PSYSCALL_LOG_ENTRY e = DaClaim(&seq);
@@ -527,19 +581,25 @@ static NTSTATUS DaAsyncIoctlCompletion(PDEVICE_OBJECT DeviceObject, PIRP Irp, PV
         UCHAR origCtrl = ctx->OrigControl;
         ExFreePoolWithTag(ctx, DA_POOL_TAG);
 
-        if (Irp->PendingReturned) {
+        BOOLEAN invokeOrig = FALSE;
+        if (origComp) {
+            if (NT_SUCCESS(Irp->IoStatus.Status) && (origCtrl & SL_INVOKE_ON_SUCCESS)) invokeOrig = TRUE;
+            else if (!NT_SUCCESS(Irp->IoStatus.Status) && (origCtrl & SL_INVOKE_ON_ERROR)) invokeOrig = TRUE;
+            else if (Irp->Cancel && (origCtrl & SL_INVOKE_ON_CANCEL)) invokeOrig = TRUE;
+        }
+        if (invokeOrig) {
+            // Let the original completion routine propagate PendingReturned (or return
+            // STATUS_MORE_PROCESSING_REQUIRED without corrupting pending state).
+            ret = origComp(DeviceObject, Irp, origCtx);
+        } else if (Irp->PendingReturned && Irp->CurrentLocation <= Irp->StackCount) {
+            // Only mark pending when a valid stack location exists (CurrentLocation == StackCount + 1
+            // means this was the top-level IRP stack slot — IoMarkIrpPending would write OOB past the IRP!).
             IoMarkIrpPending(Irp);
         }
-        if (origComp) {
-            BOOLEAN call = FALSE;
-            if (NT_SUCCESS(Irp->IoStatus.Status) && (origCtrl & SL_INVOKE_ON_SUCCESS)) call = TRUE;
-            else if (!NT_SUCCESS(Irp->IoStatus.Status) && (origCtrl & SL_INVOKE_ON_ERROR)) call = TRUE;
-            else if (Irp->Cancel && (origCtrl & SL_INVOKE_ON_CANCEL)) call = TRUE;
-            if (call) {
-                return origComp(DeviceObject, Irp, origCtx);
-            }
-        }
-    } else if (Irp->PendingReturned) {
+        InterlockedDecrement(&g_DaPendingCompletions);
+        return ret;
+    }
+    if (Irp->PendingReturned && Irp->CurrentLocation <= Irp->StackCount) {
         IoMarkIrpPending(Irp);
     }
     return STATUS_CONTINUE_COMPLETION;
@@ -553,8 +613,11 @@ static NTSTATUS DriverAuditDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         return STATUS_INVALID_PARAMETER;
     }
 
-    DRIVER_AUDIT_TARGET* t = DaFindTargetByDriverObject(DeviceObject->DriverObject);
+    DRIVER_AUDIT_TARGET* t = DaAcquireTargetByDriverObject(DeviceObject->DriverObject);
     if (!t) {
+        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
         InterlockedDecrement(&g_ActiveHookCalls);
         return STATUS_INVALID_DEVICE_REQUEST;
     }
@@ -567,34 +630,29 @@ static NTSTATUS DriverAuditDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
     ULONG reqPid = 0;
     UCHAR reqImage[MAX_IMAGE_NAME] = { 0 };
-    __try {
-        PEPROCESS req = IoGetRequestorProcess(Irp);
-        if (req) {
-            reqPid = (ULONG)(ULONG_PTR)PsGetProcessId(req);
-            PCHAR img = PsGetProcessImageFileName(req);
-            if (img && img[0]) {
-                ULONG i = 0;
-                while (i < MAX_IMAGE_NAME - 1 && img[i]) { reqImage[i] = (UCHAR)img[i]; i++; }
-            }
+    PEPROCESS req = IoGetRequestorProcess(Irp);
+    if (req) {
+        reqPid = (ULONG)(ULONG_PTR)PsGetProcessId(req);
+        PCHAR img = PsGetProcessImageFileName(req);
+        if (img && img[0]) {
+            ULONG i = 0;
+            while (i < MAX_IMAGE_NAME - 1 && img[i]) { reqImage[i] = (UCHAR)img[i]; i++; }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
 
     BOOLEAN isIoctl = (major == IRP_MJ_DEVICE_CONTROL ||
                        major == IRP_MJ_INTERNAL_DEVICE_CONTROL);
-    PVOID inBuf = NULL;
-    if (isIoctl && inLen) {
-        if ((ioctl & 3) == METHOD_NEITHER) {
-            inBuf = sl ? sl->Parameters.DeviceIoControl.Type3InputBuffer : NULL;
-        } else {
-            inBuf = Irp->AssociatedIrp.SystemBuffer;
-        }
-    }
+    BOOLEAN isUserIoctl = (major == IRP_MJ_DEVICE_CONTROL);
 
     PDRIVER_DISPATCH orig = NULL;
     for (ULONG i = 0; i < DA_HOOKED_MAJOR_COUNT; i++) {
         if (g_DaHookedMajors[i] == major) { orig = t->SavedDispatch[i]; break; }
     }
     if (!orig || orig == DriverAuditDispatch) {
+        ExReleaseRundownProtection(&t->Rundown);
+        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
         InterlockedDecrement(&g_ActiveHookCalls);
         return STATUS_INVALID_DEVICE_REQUEST;
     }
@@ -602,39 +660,53 @@ static NTSTATUS DriverAuditDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     // Snapshot pre-call IOCTL/IRP fields BEFORE invoking original (IRP may be freed by orig!).
     UCHAR devName[DA_DEVICE_NAME_MAX] = { 0 };
     DaCopyDeviceName(t, DeviceObject, devName);
+    UCHAR shortName[MAX_IMAGE_NAME] = { 0 };
+    RtlCopyMemory(shortName, t->ShortName, MAX_IMAGE_NAME);
+
+    // Only preview input buffer for IRP_MJ_DEVICE_CONTROL (INTERNAL_DEVICE_CONTROL
+    // repurposes Parameters.Others for URBs/SRBs where InputBufferLength is not a buffer size).
     UCHAR inPreview[MAX_WRITTEN_DATA];
     USHORT inPreviewLen = 0;
-    if (isIoctl && inBuf && inLen) {
+    if (isUserIoctl && inLen > 0) {
         ULONG n = inLen > MAX_WRITTEN_DATA ? MAX_WRITTEN_DATA : inLen;
-        if ((ioctl & 3) == METHOD_NEITHER && Irp->RequestorMode == UserMode) {
-            if (SafeCopyFromUser(inPreview, inBuf, n)) inPreviewLen = (USHORT)n;
-        } else if (MmIsAddressValid(inBuf)) {
-            __try {
-                RtlCopyMemory(inPreview, inBuf, n);
-                inPreviewLen = (USHORT)n;
-            } __except (EXCEPTION_EXECUTE_HANDLER) { inPreviewLen = 0; }
+        ULONG method = ioctl & 3;
+        if (method == METHOD_NEITHER) {
+            PVOID inBuf = sl ? sl->Parameters.DeviceIoControl.Type3InputBuffer : NULL;
+            if (inBuf && Irp->RequestorMode == UserMode &&
+                KeGetCurrentIrql() <= APC_LEVEL &&
+                req && req == PsGetCurrentProcess()) {
+                if (SafeReadUserMemory(inPreview, inBuf, n)) inPreviewLen = (USHORT)n;
+            }
+        } else {
+            PVOID inBuf = Irp->AssociatedIrp.SystemBuffer;
+            if (inBuf && SafeCopyKernel(inPreview, inBuf, n)) inPreviewLen = (USHORT)n;
         }
     }
 
-    // Hook completion routine for async IOCTLs if a stack slot is available.
-    if (isIoctl && sl && Irp->CurrentLocation <= Irp->StackCount) {
+    // Hook completion routine for async IOCTLs only when not unloading.
+    if (isIoctl && sl && !g_DriverUnloading && Irp->CurrentLocation <= Irp->StackCount) {
         PDA_IRP_CTX ctx = (PDA_IRP_CTX)ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(DA_IRP_CTX), DA_POOL_TAG);
         if (ctx) {
             ctx->IoctlCode      = ioctl;
             ctx->InLen          = inLen;
             ctx->OutLen         = outLen;
             ctx->ReqPid         = reqPid;
-            RtlCopyMemory(ctx->ShortName, t->ShortName, MAX_IMAGE_NAME);
+            RtlCopyMemory(ctx->ShortName, shortName, MAX_IMAGE_NAME);
             RtlCopyMemory(ctx->ReqImage, reqImage, MAX_IMAGE_NAME);
             RtlCopyMemory(ctx->DeviceName, devName, DA_DEVICE_NAME_MAX);
             ctx->OrigCompletion = sl->CompletionRoutine;
             ctx->OrigContext    = sl->Context;
             ctx->OrigControl    = sl->Control;
+            InterlockedIncrement(&g_DaPendingCompletions);
             sl->CompletionRoutine = DaAsyncIoctlCompletion;
             sl->Context           = ctx;
             sl->Control           = SL_INVOKE_ON_SUCCESS | SL_INVOKE_ON_ERROR | SL_INVOKE_ON_CANCEL;
         }
     }
+
+    // Release target rundown BEFORE calling orig (we already copied shortName/devName/orig)
+    // so DriverAuditShutdown/DaDetachSlot never deadlocks if orig blocks inside the target driver.
+    ExReleaseRundownProtection(&t->Rundown);
 
     NTSTATUS status = orig(DeviceObject, Irp);
 
@@ -643,7 +715,7 @@ static NTSTATUS DriverAuditDispatch(PDEVICE_OBJECT DeviceObject, PIRP Irp)
     ULONG seq = 0;
     PSYSCALL_LOG_ENTRY e = DaClaim(&seq);
     if (e) {
-        DaStampTargetName(e, t);
+        RtlCopyMemory(e->ImageName, shortName, MAX_IMAGE_NAME);
         e->TargetProcessId = reqPid;
         RtlCopyMemory(e->TargetImageName, reqImage, MAX_IMAGE_NAME);
         RtlCopyMemory(e->DataPayload, devName, DA_DEVICE_NAME_MAX);
@@ -711,20 +783,32 @@ static VOID DaEnqueue(const CHAR* name, UCHAR kind)
 
 VOID DaOnLoadDriverRequest(PCUNICODE_STRING serviceKey)
 {
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-    if (!logBuf || !serviceKey || !serviceKey->Buffer) return;
-    if (logBuf->DriverTrackMode != 2) return;
+    if (!serviceKey) return;
+    PSYSCALL_LOG_BUFFER logBuf = NangaAcquireRing();
+    if (!logBuf) return;
+    LONG trackMode = logBuf->DriverTrackMode;
+    NangaReleaseRing();
+    if (trackMode != 2) return;
     if (!IsTrackedPid((ULONG)(ULONG_PTR)PsGetCurrentProcessId())) return;
 
-    CHAR name[MAX_DRIVER_NAME];
-    ULONG len = serviceKey->Length / sizeof(WCHAR);
+    UNICODE_STRING localUs = { 0 };
+    if (!SafeCopyFromUser(&localUs, serviceKey, sizeof(localUs))) return;
+    if (!localUs.Buffer || localUs.Length == 0) return;
+
+    ULONG len = localUs.Length / sizeof(WCHAR);
+    if (len == 0 || len > 512) return;
+    WCHAR wbuf[512];
+    if (!SafeCopyFromUser(wbuf, localUs.Buffer, len * sizeof(WCHAR))) return;
+
     ULONG start = len;
-    while (start > 0 && serviceKey->Buffer[start - 1] != L'\\') start--;
+    while (start > 0 && wbuf[start - 1] != L'\\') start--;
     if (start >= len) return;
     ULONG n = len - start;
     if (n == 0 || n >= MAX_DRIVER_NAME) return;
+
+    CHAR name[MAX_DRIVER_NAME];
     for (ULONG i = 0; i < n; i++) {
-        WCHAR w = serviceKey->Buffer[start + i];
+        WCHAR w = wbuf[start + i];
         name[i] = (w >= 256) ? '?' : (CHAR)w;
     }
     name[n] = 0;
@@ -790,7 +874,7 @@ static BOOLEAN DaReadServiceImagePath(const CHAR* serviceName, PUCHAR out, ULONG
 // ---------------------------------------------------------------------------
 static VOID DaPublishTrackedList(VOID)
 {
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+    PSYSCALL_LOG_BUFFER logBuf = NangaAcquireRing();
     if (!logBuf) return;
     LONG count = 0;
     for (ULONG i = 0; i < MAX_TRACKED_DRIVERS; i++) {
@@ -806,9 +890,10 @@ static VOID DaPublishTrackedList(VOID)
     InterlockedExchange(&logBuf->TrackedDriverCount, count);
     InterlockedExchange(&g_AuditActiveCount, count);
     InterlockedExchange(&logBuf->DriverAuditStatus, count > 0 ? 2 : 0);
+    NangaReleaseRing();
 }
 
-static VOID DaDetachSlot(ULONG slot, BOOLEAN emitUnloadEvent)
+static VOID DaDetachSlotLocked(ULONG slot, BOOLEAN emitUnloadEvent)
 {
     if (slot >= MAX_TRACKED_DRIVERS) return;
     DRIVER_AUDIT_TARGET* t = &g_AuditTargets[slot];
@@ -836,13 +921,22 @@ static VOID DaDetachSlot(ULONG slot, BOOLEAN emitUnloadEvent)
     DaPublishTrackedList();
 }
 
+static VOID DaDetachSlot(ULONG slot, BOOLEAN emitUnloadEvent)
+{
+    ExAcquireFastMutex(&g_DaTargetsLock);
+    DaDetachSlotLocked(slot, emitUnloadEvent);
+    ExReleaseFastMutex(&g_DaTargetsLock);
+}
+
 static VOID DaDetachAll(BOOLEAN emitUnloadEvent)
 {
+    ExAcquireFastMutex(&g_DaTargetsLock);
     for (ULONG i = 0; i < MAX_TRACKED_DRIVERS; i++) {
         if (g_AuditTargets[i].Active || g_AuditTargets[i].DriverObject) {
-            DaDetachSlot(i, emitUnloadEvent);
+            DaDetachSlotLocked(i, emitUnloadEvent);
         }
     }
+    ExReleaseFastMutex(&g_DaTargetsLock);
 }
 
 static BOOLEAN DaProcessPending(DA_PENDING* p)
@@ -893,9 +987,12 @@ static BOOLEAN DaProcessPending(DA_PENDING* p)
         return FALSE;
     }
 
+    ExAcquireFastMutex(&g_DaTargetsLock);
+
     // Check if already auditing this ImageBase; if so, drop duplicate.
     for (ULONG s = 0; s < MAX_TRACKED_DRIVERS; s++) {
         if (g_AuditTargets[s].Active && g_AuditTargets[s].ImageBase == imageBase) {
+            ExReleaseFastMutex(&g_DaTargetsLock);
             ObDereferenceObject(drvObj);
             return TRUE;
         }
@@ -910,7 +1007,7 @@ static BOOLEAN DaProcessPending(DA_PENDING* p)
         }
     }
     if (slot == MAX_TRACKED_DRIVERS) {
-        DaDetachSlot(0, FALSE);
+        DaDetachSlotLocked(0, FALSE);
         slot = 0;
     }
 
@@ -933,29 +1030,37 @@ static BOOLEAN DaProcessPending(DA_PENDING* p)
     DaInstallDispatchHooks(t);
     DaPublishTrackedList();
 
+    UCHAR fullNameCopy[MAX_DRIVER_NAME] = { 0 };
+    UCHAR shortNameCopy[MAX_IMAGE_NAME] = { 0 };
+    ULONG devCountCopy = t->DeviceCount;
+    RtlCopyMemory(fullNameCopy, t->FullName, MAX_DRIVER_NAME);
+    RtlCopyMemory(shortNameCopy, t->ShortName, MAX_IMAGE_NAME);
+
+    ExReleaseFastMutex(&g_DaTargetsLock);
+
     ULONG seq = 0;
     PSYSCALL_LOG_ENTRY e = DaClaim(&seq);
     if (e) {
-        DaStampTargetName(e, t);
+        RtlCopyMemory(e->ImageName, shortNameCopy, MAX_IMAGE_NAME);
         e->Param1 = (ULONG64)imageBase;
         e->Param2 = (ULONG64)imageSize;
-        RtlCopyMemory(e->DataPayload, t->FullName, MAX_DRIVER_NAME);
+        RtlCopyMemory(e->DataPayload, fullNameCopy, MAX_DRIVER_NAME);
         DaCommit(e, SSN_DRIVER_LOAD, STATUS_SUCCESS, seq);
     }
 
     e = DaClaim(&seq);
     if (e) {
-        DaStampTargetName(e, t);
+        RtlCopyMemory(e->ImageName, shortNameCopy, MAX_IMAGE_NAME);
         e->Param1 = (ULONG64)imageBase;
         e->Param2 = (ULONG64)imageSize;
         e->Param3 = (ULONG64)(ULONG_PTR)drvObj;
-        e->Param4 = (ULONG64)t->DeviceCount;
-        RtlCopyMemory(e->DataPayload, t->FullName, MAX_DRIVER_NAME);
+        e->Param4 = (ULONG64)devCountCopy;
+        RtlCopyMemory(e->DataPayload, fullNameCopy, MAX_DRIVER_NAME);
         DaCommit(e, SSN_DRIVER_INFO, STATUS_SUCCESS, seq);
     }
 
     DbgPrint("[SyscallLogger] driver-audit[%lu]: %s base=%p size=%x devices=%lu\n",
-             slot, t->FullName, (PVOID)imageBase, imageSize, t->DeviceCount);
+             slot, fullNameCopy, (PVOID)imageBase, imageSize, devCountCopy);
     return TRUE;
 }
 
@@ -963,8 +1068,11 @@ static VOID DaLoadImageNotify(PUNICODE_STRING FullImageName, HANDLE ProcessId,
                               PIMAGE_INFO ImageInfo)
 {
     if (!ImageInfo || !ImageInfo->SystemModeImage) return;
-    PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-    if (!logBuf || logBuf->DriverTrackMode != 2) return;
+    PSYSCALL_LOG_BUFFER logBuf = NangaAcquireRing();
+    if (!logBuf) return;
+    LONG trackMode = logBuf->DriverTrackMode;
+    NangaReleaseRing();
+    if (trackMode != 2) return;
     if (!IsTrackedPid((ULONG)(ULONG_PTR)ProcessId) &&
         !IsTrackedPid((ULONG)(ULONG_PTR)PsGetCurrentProcessId())) return;
     if (!FullImageName || !FullImageName->Buffer) return;
@@ -1017,6 +1125,7 @@ static VOID DaVerifyTargets(VOID)
     PDA_SYS_MODULE_LIST mods = DaQueryModuleList();
     if (!mods) return;
 
+    ExAcquireFastMutex(&g_DaTargetsLock);
     for (ULONG s = 0; s < MAX_TRACKED_DRIVERS; s++) {
         DRIVER_AUDIT_TARGET* t = &g_AuditTargets[s];
         if (!t->Active) continue;
@@ -1030,7 +1139,7 @@ static VOID DaVerifyTargets(VOID)
         }
         if (!stillLoaded) {
             DbgPrint("[SyscallLogger] driver-audit[%lu] unloaded: %s\n", s, t->FullName);
-            DaDetachSlot(s, TRUE);
+            DaDetachSlotLocked(s, TRUE);
             continue;
         }
 
@@ -1047,6 +1156,7 @@ static VOID DaVerifyTargets(VOID)
             }
         }
     }
+    ExReleaseFastMutex(&g_DaTargetsLock);
     DaFreeModuleList(mods);
 }
 
@@ -1057,14 +1167,25 @@ static VOID DriverAuditWorker(PVOID Context)
     timeout.QuadPart = (LONGLONG)DA_POLL_MS * -10000;
 
     while (!g_DriverUnloading) {
-        PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+        PSYSCALL_LOG_BUFFER logBuf = NangaAcquireRing();
         if (logBuf) {
             __try {
                 DaCheckExplicitRequest(logBuf);
                 for (ULONG i = 0; i < DA_PENDING_MAX; i++) {
-                    if (!g_DaPending[i].Active) continue;
-                    if (DaProcessPending(&g_DaPending[i]))
-                        g_DaPending[i].Active = 0;
+                    DA_PENDING item;
+                    ExAcquireFastMutex(&g_DaQueueLock);
+                    BOOLEAN active = (g_DaPending[i].Active != 0);
+                    if (active) item = g_DaPending[i];
+                    ExReleaseFastMutex(&g_DaQueueLock);
+                    if (!active) continue;
+
+                    BOOLEAN done = DaProcessPending(&item);
+                    ExAcquireFastMutex(&g_DaQueueLock);
+                    if (g_DaPending[i].Active) {
+                        if (done) g_DaPending[i].Active = 0;
+                        else g_DaPending[i].Attempts = item.Attempts;
+                    }
+                    ExReleaseFastMutex(&g_DaQueueLock);
                 }
                 if (g_AuditActiveCount > 0) {
                     DaVerifyTargets();
@@ -1076,6 +1197,7 @@ static VOID DriverAuditWorker(PVOID Context)
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 DbgPrint("[SyscallLogger] driver-audit worker tick exception\n");
             }
+            NangaReleaseRing();
         }
 
         NTSTATUS wait = KeWaitForSingleObject(&g_UnloadEvent, Executive,
@@ -1088,6 +1210,7 @@ static VOID DriverAuditWorker(PVOID Context)
 NTSTATUS DriverAuditInit(VOID)
 {
     ExInitializeFastMutex(&g_DaQueueLock);
+    ExInitializeFastMutex(&g_DaTargetsLock);
     RtlZeroMemory(g_DaPending, sizeof(g_DaPending));
     RtlZeroMemory(g_AuditTargets, sizeof(g_AuditTargets));
     g_AuditActiveCount = 0;
@@ -1159,6 +1282,14 @@ typedef NTSTATUS (*NtUnloadDriver_t2)(PUNICODE_STRING);
 typedef NTSTATUS (*NtCreateEvent_t2)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES, EVENT_TYPE, BOOLEAN);
 typedef NTSTATUS (*NtSetEvent_t2)(HANDLE, PULONG);
 
+static PCUNICODE_STRING DaReadObjAttrName(POBJECT_ATTRIBUTES oa)
+{
+    if (!oa) return NULL;
+    OBJECT_ATTRIBUTES localOa;
+    if (!SafeCopyKernel(&localOa, oa, sizeof(localOa))) return NULL;
+    return localOa.ObjectName;
+}
+
 static VOID DaLogDriverSyscall(const DRIVER_AUDIT_TARGET* t, ULONG ssn, NTSTATUS status,
                                PCUNICODE_STRING objName, const ULONG64* p, ULONG np,
                                const VOID* preview, ULONG previewLen)
@@ -1171,20 +1302,22 @@ static VOID DaLogDriverSyscall(const DRIVER_AUDIT_TARGET* t, ULONG ssn, NTSTATUS
         for (ULONG i = 0; i < np && i < 8; i++) (&e->Param1)[i] = p[i];
     }
     if (objName) CopyStringSafe(e->DataPayload, objName);
-    if (preview && previewLen && MmIsAddressValid((PVOID)preview)) {
+    if (preview && previewLen && NT_SUCCESS(status) && status != STATUS_PENDING) {
         ULONG n = previewLen > MAX_WRITTEN_DATA ? MAX_WRITTEN_DATA : previewLen;
-        __try {
-            RtlCopyMemory(e->WrittenData, preview, n);
+        if (SafeCopyKernel(e->WrittenData, preview, n)) {
             e->WrittenDataLen = (USHORT)n;
-        } __except (EXCEPTION_EXECUTE_HANDLER) { e->WrittenDataLen = 0; }
+        }
     }
     DaCommit(e, ssn | SSN_FLAG_DRIVER_ORIGIN, status, seq);
 }
 
 static BOOLEAN DaUserCallerLogged(VOID)
 {
-    PSYSCALL_LOG_BUFFER lb = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
-    if (!lb || !lb->CaptureEnabled) return FALSE;
+    PSYSCALL_LOG_BUFFER lb = NangaAcquireRing();
+    if (!lb) return FALSE;
+    BOOLEAN enabled = (lb->CaptureEnabled != 0);
+    NangaReleaseRing();
+    if (!enabled) return FALSE;
     return IsTrackedPid((ULONG)(ULONG_PTR)PsGetCurrentProcessId());
 }
 
@@ -1198,8 +1331,7 @@ static NTSTATUS HookedNtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
     DRIVER_AUDIT_TARGET* dt = DaStackFindTargetFrame();
     if (dt) {
         ULONG64 p[3] = { (ULONG64)DesiredAccess, (ULONG64)ShareAccess, (ULONG64)OpenOptions };
-        PCUNICODE_STRING on = NULL;
-        if (ObjectAttributes && MmIsAddressValid(ObjectAttributes)) on = ObjectAttributes->ObjectName;
+        PCUNICODE_STRING on = DaReadObjAttrName(ObjectAttributes);
         DaLogDriverSyscall(dt, g_SSN_NtOpenFile, status, on, p, 3, NULL, 0);
         InterlockedDecrement(&g_ActiveHookCalls);
         return status;
@@ -1235,8 +1367,7 @@ static NTSTATUS HookedNtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess
         ULONG64 p[7] = { (ULONG64)DesiredAccess, (ULONG64)CreateOptions,
                          (ULONG64)CreateDisposition, (ULONG64)FileAttributes,
                          (ULONG64)ShareAccess, 0, (ULONG64)EaLength };
-        PCUNICODE_STRING on = NULL;
-        if (ObjectAttributes && MmIsAddressValid(ObjectAttributes)) on = ObjectAttributes->ObjectName;
+        PCUNICODE_STRING on = DaReadObjAttrName(ObjectAttributes);
         DaLogDriverSyscall(dt, g_SSN_NtCreateFile, status, on, p, 7, NULL, 0);
         InterlockedDecrement(&g_ActiveHookCalls);
         return status;
@@ -1270,11 +1401,18 @@ static NTSTATUS HookedNtReadFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRouti
         ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset, Key);
     DRIVER_AUDIT_TARGET* dt = DaStackFindTargetFrame();
     if (dt) {
-        ULONG64 bo = 0;
-        if (ByteOffset && MmIsAddressValid(ByteOffset)) bo = (ULONG64)ByteOffset->QuadPart;
-        ULONG64 p[2] = { (ULONG64)Length, bo };
+        LARGE_INTEGER bo = { 0 };
+        if (ByteOffset) SafeCopyKernel(&bo, ByteOffset, sizeof(bo));
+        ULONG64 p[2] = { (ULONG64)Length, (ULONG64)bo.QuadPart };
+        ULONG actualLen = 0;
+        if (NT_SUCCESS(status) && status != STATUS_PENDING && IoStatusBlock) {
+            IO_STATUS_BLOCK iosb = { 0 };
+            if (SafeCopyKernel(&iosb, IoStatusBlock, sizeof(iosb))) {
+                actualLen = (iosb.Information < Length) ? (ULONG)iosb.Information : Length;
+            }
+        }
         DaLogDriverSyscall(dt, g_SSN_NtReadFile, status, NULL, p, 2,
-                           NT_SUCCESS(status) ? Buffer : NULL, Length);
+                           actualLen ? Buffer : NULL, actualLen);
         InterlockedDecrement(&g_ActiveHookCalls);
         return status;
     }
@@ -1305,9 +1443,9 @@ static NTSTATUS HookedNtWriteFile(HANDLE FileHandle, HANDLE Event, PVOID ApcRout
         ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset, Key);
     DRIVER_AUDIT_TARGET* dt = DaStackFindTargetFrame();
     if (dt) {
-        ULONG64 bo = 0;
-        if (ByteOffset && MmIsAddressValid(ByteOffset)) bo = (ULONG64)ByteOffset->QuadPart;
-        ULONG64 p[2] = { (ULONG64)Length, bo };
+        LARGE_INTEGER bo = { 0 };
+        if (ByteOffset) SafeCopyKernel(&bo, ByteOffset, sizeof(bo));
+        ULONG64 p[2] = { (ULONG64)Length, (ULONG64)bo.QuadPart };
         DaLogDriverSyscall(dt, g_SSN_NtWriteFile, status, NULL, p, 2, Buffer, Length);
         InterlockedDecrement(&g_ActiveHookCalls);
         return status;
@@ -1447,7 +1585,7 @@ static NTSTATUS HookedNtOpenKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess,
     DRIVER_AUDIT_TARGET* dt = DaStackFindTargetFrame();
     if (dt) {
         ULONG64 p[1] = { (ULONG64)DesiredAccess };
-        PCUNICODE_STRING on = (ObjectAttributes && MmIsAddressValid(ObjectAttributes)) ? ObjectAttributes->ObjectName : NULL;
+        PCUNICODE_STRING on = DaReadObjAttrName(ObjectAttributes);
         DaLogDriverSyscall(dt, g_SSN_NtOpenKey, status, on, p, 1, NULL, 0);
         InterlockedDecrement(&g_ActiveHookCalls);
         return status;
@@ -1476,9 +1614,10 @@ static NTSTATUS HookedNtCreateKey(PHANDLE KeyHandle, ACCESS_MASK DesiredAccess,
         ObjectAttributes, TitleIndex, Class, CreateOptions, Disposition);
     DRIVER_AUDIT_TARGET* dt = DaStackFindTargetFrame();
     if (dt) {
-        ULONG disp = (Disposition && MmIsAddressValid(Disposition)) ? *Disposition : 0;
+        ULONG disp = 0;
+        if (NT_SUCCESS(status) && Disposition) SafeCopyKernel(&disp, Disposition, sizeof(disp));
         ULONG64 p[3] = { (ULONG64)DesiredAccess, (ULONG64)CreateOptions, (ULONG64)disp };
-        PCUNICODE_STRING on = (ObjectAttributes && MmIsAddressValid(ObjectAttributes)) ? ObjectAttributes->ObjectName : NULL;
+        PCUNICODE_STRING on = DaReadObjAttrName(ObjectAttributes);
         DaLogDriverSyscall(dt, g_SSN_NtCreateKey, status, on, p, 3, NULL, 0);
         InterlockedDecrement(&g_ActiveHookCalls);
         return status;
@@ -1608,13 +1747,15 @@ static NTSTATUS HookedNtUnloadDrv(PUNICODE_STRING DriverServiceName)
             if (*p == '\\') last = p + 1;
         }
         if (last[0]) {
+            ExAcquireFastMutex(&g_DaTargetsLock);
             for (ULONG s = 0; s < MAX_TRACKED_DRIVERS; s++) {
                 if (g_AuditTargets[s].Active &&
                     (DaStrEqualsCI(last, g_AuditTargets[s].FullName) ||
                      DaStrEqualsCI(last, g_AuditTargets[s].ShortName))) {
-                    DaDetachSlot(s, TRUE);
+                    DaDetachSlotLocked(s, TRUE);
                 }
             }
+            ExReleaseFastMutex(&g_DaTargetsLock);
         }
     }
 
@@ -1643,7 +1784,7 @@ static NTSTATUS HookedNtCreateEvent(PHANDLE EventHandle, ACCESS_MASK DesiredAcce
     DRIVER_AUDIT_TARGET* dt = DaStackFindTargetFrame();
     if (dt) {
         ULONG64 p[2] = { (ULONG64)EventType, (ULONG64)(InitialState ? 1 : 0) };
-        PCUNICODE_STRING on = (ObjectAttributes && MmIsAddressValid(ObjectAttributes)) ? ObjectAttributes->ObjectName : NULL;
+        PCUNICODE_STRING on = DaReadObjAttrName(ObjectAttributes);
         DaLogDriverSyscall(dt, g_SSN_NtCreateEvent, status, on, p, 2, NULL, 0);
         InterlockedDecrement(&g_ActiveHookCalls);
         return status;
@@ -1667,7 +1808,7 @@ static NTSTATUS HookedNtOpenEvent(PHANDLE EventHandle, ACCESS_MASK DesiredAccess
     DRIVER_AUDIT_TARGET* dt = DaStackFindTargetFrame();
     if (dt) {
         ULONG64 p[1] = { (ULONG64)DesiredAccess };
-        PCUNICODE_STRING on = (ObjectAttributes && MmIsAddressValid(ObjectAttributes)) ? ObjectAttributes->ObjectName : NULL;
+        PCUNICODE_STRING on = DaReadObjAttrName(ObjectAttributes);
         DaLogDriverSyscall(dt, g_SSN_NtOpenEvent, status, on, p, 1, NULL, 0);
         InterlockedDecrement(&g_ActiveHookCalls);
         return status;
@@ -1711,7 +1852,7 @@ static NTSTATUS HookedNtOpenDirObj(PHANDLE DirectoryHandle, ACCESS_MASK DesiredA
     DRIVER_AUDIT_TARGET* dt = DaStackFindTargetFrame();
     if (dt) {
         ULONG64 p[1] = { (ULONG64)DesiredAccess };
-        PCUNICODE_STRING on = (ObjectAttributes && MmIsAddressValid(ObjectAttributes)) ? ObjectAttributes->ObjectName : NULL;
+        PCUNICODE_STRING on = DaReadObjAttrName(ObjectAttributes);
         DaLogDriverSyscall(dt, g_SSN_NtOpenDirObj, status, on, p, 1, NULL, 0);
         InterlockedDecrement(&g_ActiveHookCalls);
         return status;
@@ -1762,17 +1903,21 @@ static VOID DaLogApiEvent(const DRIVER_AUDIT_TARGET* t, const CHAR* apiName,
         for (ULONG i = 0; i < np && i < 8; i++) (&e->Param1)[i] = p[i];
     }
     if (apiName) CopyAsciiToPayload(e->DataPayload, (const UCHAR*)apiName);
-    if (nameArg && MmIsAddressValid((PVOID)nameArg) && nameArg->Buffer && nameArg->Length) {
-        ULONG pos = 0;
-        while (pos < MAX_PAYLOAD - 1 && e->DataPayload[pos]) pos++;
-        if (pos < MAX_PAYLOAD - 2) {
-            e->DataPayload[pos++] = '|';
-            ULONG n = nameArg->Length / sizeof(WCHAR);
-            if (n > MAX_PAYLOAD - 1 - pos) n = MAX_PAYLOAD - 1 - pos;
-            __try {
-                for (ULONG i = 0; i < n; i++) e->DataPayload[pos + i] = (UCHAR)nameArg->Buffer[i];
-                e->DataPayload[pos + n] = 0;
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    if (nameArg) {
+        UNICODE_STRING localUs = { 0 };
+        if (SafeCopyKernel(&localUs, nameArg, sizeof(localUs)) && localUs.Buffer && localUs.Length) {
+            ULONG pos = 0;
+            while (pos < MAX_PAYLOAD - 1 && e->DataPayload[pos]) pos++;
+            if (pos < MAX_PAYLOAD - 2) {
+                ULONG n = localUs.Length / sizeof(WCHAR);
+                if (n > MAX_PAYLOAD - 2 - pos) n = MAX_PAYLOAD - 2 - pos;
+                WCHAR wbuf[MAX_PAYLOAD];
+                if (n > 0 && SafeCopyKernel(wbuf, localUs.Buffer, n * sizeof(WCHAR))) {
+                    e->DataPayload[pos++] = '|';
+                    for (ULONG i = 0; i < n; i++) e->DataPayload[pos + i] = (UCHAR)wbuf[i];
+                    e->DataPayload[pos + n] = 0;
+                }
+            }
         }
     }
     e->Returns.BaseAddress = result;
@@ -1781,82 +1926,102 @@ static VOID DaLogApiEvent(const DRIVER_AUDIT_TARGET* t, const CHAR* apiName,
 
 static NTSTATUS Da_W_PsLookupProcessByProcessId(HANDLE ProcessId, PEPROCESS* Process)
 {
+    InterlockedIncrement(&g_ActiveHookCalls);
     DRIVER_AUDIT_TARGET* dt = DaCallerIsTargetDirectAddr(_ReturnAddress());
     NTSTATUS st = Da_O_PsLookupProcessByProcessId(ProcessId, Process);
     if (dt) {
-        ULONG64 p[2] = { (ULONG64)(ULONG_PTR)ProcessId, (Process ? (ULONG64)(ULONG_PTR)*Process : 0) };
+        PEPROCESS outEp = NULL;
+        if (NT_SUCCESS(st) && Process) SafeCopyKernel(&outEp, Process, sizeof(outEp));
+        ULONG64 p[2] = { (ULONG64)(ULONG_PTR)ProcessId, (ULONG64)(ULONG_PTR)outEp };
         DaLogApiEvent(dt, "PsLookupProcessByProcessId", st, 0, p, 2, NULL);
     }
+    InterlockedDecrement(&g_ActiveHookCalls);
     return st;
 }
 
 static NTSTATUS Da_W_PsLookupThreadByThreadId(HANDLE ThreadId, PETHREAD* Thread)
 {
+    InterlockedIncrement(&g_ActiveHookCalls);
     DRIVER_AUDIT_TARGET* dt = DaCallerIsTargetDirectAddr(_ReturnAddress());
     NTSTATUS st = Da_O_PsLookupThreadByThreadId(ThreadId, Thread);
     if (dt) {
-        ULONG64 p[2] = { (ULONG64)(ULONG_PTR)ThreadId, (Thread ? (ULONG64)(ULONG_PTR)*Thread : 0) };
+        PETHREAD outEt = NULL;
+        if (NT_SUCCESS(st) && Thread) SafeCopyKernel(&outEt, Thread, sizeof(outEt));
+        ULONG64 p[2] = { (ULONG64)(ULONG_PTR)ThreadId, (ULONG64)(ULONG_PTR)outEt };
         DaLogApiEvent(dt, "PsLookupThreadByThreadId", st, 0, p, 2, NULL);
     }
+    InterlockedDecrement(&g_ActiveHookCalls);
     return st;
 }
 
 static VOID Da_W_KeStackAttachProcess(PEPROCESS Process, PKAPC_STATE ApcState)
 {
+    InterlockedIncrement(&g_ActiveHookCalls);
     DRIVER_AUDIT_TARGET* dt = DaCallerIsTargetDirectAddr(_ReturnAddress());
     Da_O_KeStackAttachProcess(Process, ApcState);
     if (dt) {
         ULONG64 p[1] = { (ULONG64)(ULONG_PTR)Process };
         DaLogApiEvent(dt, "KeStackAttachProcess", STATUS_SUCCESS, 0, p, 1, NULL);
     }
+    InterlockedDecrement(&g_ActiveHookCalls);
 }
 
 static VOID Da_W_KeUnstackDetachProcess(PKAPC_STATE ApcState)
 {
+    InterlockedIncrement(&g_ActiveHookCalls);
     DRIVER_AUDIT_TARGET* dt = DaCallerIsTargetDirectAddr(_ReturnAddress());
     Da_O_KeUnstackDetachProcess(ApcState);
     if (dt) {
         DaLogApiEvent(dt, "KeUnstackDetachProcess", STATUS_SUCCESS, 0, NULL, 0, NULL);
     }
+    InterlockedDecrement(&g_ActiveHookCalls);
 }
 
 static NTSTATUS Da_W_MmCopyVirtualMemory(PEPROCESS FromProcess, PVOID FromAddress,
     PEPROCESS ToProcess, PVOID ToAddress, SIZE_T BufferSize,
     KPROCESSOR_MODE PreviousMode, PSIZE_T BytesCopied)
 {
+    InterlockedIncrement(&g_ActiveHookCalls);
     DRIVER_AUDIT_TARGET* dt = DaCallerIsTargetDirectAddr(_ReturnAddress());
     NTSTATUS st = Da_O_MmCopyVirtualMemory(FromProcess, FromAddress, ToProcess,
                                            ToAddress, BufferSize, PreviousMode, BytesCopied);
     if (dt) {
+        SIZE_T copied = 0;
+        if (NT_SUCCESS(st) && BytesCopied) SafeCopyKernel(&copied, BytesCopied, sizeof(copied));
         ULONG64 p[7] = { (ULONG64)(ULONG_PTR)FromProcess, (ULONG64)(ULONG_PTR)FromAddress,
                          (ULONG64)(ULONG_PTR)ToProcess,   (ULONG64)(ULONG_PTR)ToAddress,
                          (ULONG64)BufferSize, (ULONG64)PreviousMode,
-                         (BytesCopied ? (ULONG64)*BytesCopied : 0) };
+                         (ULONG64)copied };
         DaLogApiEvent(dt, "MmCopyVirtualMemory", st, 0, p, 7, NULL);
     }
+    InterlockedDecrement(&g_ActiveHookCalls);
     return st;
 }
 
 static PVOID Da_W_MmAllocateContiguousMemory(SIZE_T NumberOfBytes, PHYSICAL_ADDRESS HighestAcceptableAddress)
 {
+    InterlockedIncrement(&g_ActiveHookCalls);
     DRIVER_AUDIT_TARGET* dt = DaCallerIsTargetDirectAddr(_ReturnAddress());
     PVOID r = Da_O_MmAllocateContiguousMemory(NumberOfBytes, HighestAcceptableAddress);
     if (dt) {
         ULONG64 p[2] = { (ULONG64)NumberOfBytes, (ULONG64)HighestAcceptableAddress.QuadPart };
         DaLogApiEvent(dt, "MmAllocateContiguousMemory", STATUS_SUCCESS, (ULONG64)(ULONG_PTR)r, p, 2, NULL);
     }
+    InterlockedDecrement(&g_ActiveHookCalls);
     return r;
 }
 
 static PVOID Da_W_MmMapIoSpace(PHYSICAL_ADDRESS PhysicalAddress, SIZE_T NumberOfBytes,
                                MEMORY_CACHING_TYPE CacheType)
 {
+    InterlockedIncrement(&g_ActiveHookCalls);
     DRIVER_AUDIT_TARGET* dt = DaCallerIsTargetDirectAddr(_ReturnAddress());
     PVOID r = Da_O_MmMapIoSpace(PhysicalAddress, NumberOfBytes, CacheType);
     if (dt) {
         ULONG64 p[3] = { (ULONG64)PhysicalAddress.QuadPart, (ULONG64)NumberOfBytes, (ULONG64)CacheType };
         DaLogApiEvent(dt, "MmMapIoSpace", STATUS_SUCCESS, (ULONG64)(ULONG_PTR)r, p, 3, NULL);
     }
+    InterlockedDecrement(&g_ActiveHookCalls);
     return r;
 }
 
@@ -1864,14 +2029,18 @@ static NTSTATUS Da_W_ObReferenceObjectByHandle(HANDLE Handle, ACCESS_MASK Desire
     POBJECT_TYPE ObjectType, KPROCESSOR_MODE AccessMode, PVOID* Object,
     POBJECT_HANDLE_INFORMATION HandleInformation)
 {
+    InterlockedIncrement(&g_ActiveHookCalls);
     DRIVER_AUDIT_TARGET* dt = DaCallerIsTargetDirectAddr(_ReturnAddress());
     NTSTATUS st = Da_O_ObReferenceObjectByHandle(Handle, DesiredAccess, ObjectType,
                                                  AccessMode, Object, HandleInformation);
     if (dt) {
+        PVOID outObj = NULL;
+        if (NT_SUCCESS(st) && Object) SafeCopyKernel(&outObj, Object, sizeof(outObj));
         ULONG64 p[4] = { (ULONG64)(ULONG_PTR)Handle, (ULONG64)DesiredAccess,
-                         (ULONG64)AccessMode, (Object ? (ULONG64)(ULONG_PTR)*Object : 0) };
+                         (ULONG64)AccessMode, (ULONG64)(ULONG_PTR)outObj };
         DaLogApiEvent(dt, "ObReferenceObjectByHandle", st, 0, p, 4, NULL);
     }
+    InterlockedDecrement(&g_ActiveHookCalls);
     return st;
 }
 
@@ -1879,19 +2048,22 @@ static NTSTATUS Da_W_ObReferenceObjectByName(PUNICODE_STRING ObjectName, ULONG A
     PACCESS_TOKEN PassedGrants, ACCESS_MASK DesiredAccess, POBJECT_TYPE ObjectType,
     KPROCESSOR_MODE AccessMode, PVOID ParseContext, PVOID* Object)
 {
+    InterlockedIncrement(&g_ActiveHookCalls);
     DRIVER_AUDIT_TARGET* dt = DaCallerIsTargetDirectAddr(_ReturnAddress());
     NTSTATUS st = Da_O_ObReferenceObjectByName(ObjectName, Attributes, PassedGrants,
         DesiredAccess, ObjectType, AccessMode, ParseContext, Object);
     if (dt) {
         ULONG64 p[2] = { (ULONG64)Attributes, (ULONG64)DesiredAccess };
-        DaLogApiEvent(dt, "ObReferenceObjectByName", st, 0, p, 2, ObjectName);
+        DaLogApiEvent(dt, "ObReferenceObjectByName", st, 0, p, 2, NT_SUCCESS(st) ? ObjectName : NULL);
     }
+    InterlockedDecrement(&g_ActiveHookCalls);
     return st;
 }
 
 static PMDL Da_W_IoAllocateMdl(PVOID VirtualAddress, ULONG Length,
     BOOLEAN SecondaryBuffer, BOOLEAN ChargeQuota, PIRP Irp)
 {
+    InterlockedIncrement(&g_ActiveHookCalls);
     DRIVER_AUDIT_TARGET* dt = DaCallerIsTargetDirectAddr(_ReturnAddress());
     PMDL r = Da_O_IoAllocateMdl(VirtualAddress, Length, SecondaryBuffer, ChargeQuota, Irp);
     if (dt) {
@@ -1900,6 +2072,7 @@ static PMDL Da_W_IoAllocateMdl(PVOID VirtualAddress, ULONG Length,
                          (ULONG64)(ULONG_PTR)Irp };
         DaLogApiEvent(dt, "IoAllocateMdl", STATUS_SUCCESS, (ULONG64)(ULONG_PTR)r, p, 5, NULL);
     }
+    InterlockedDecrement(&g_ActiveHookCalls);
     return r;
 }
 

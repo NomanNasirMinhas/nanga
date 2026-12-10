@@ -10,6 +10,63 @@ PFLT_FILTER g_FilterHandle = NULL;
 PVOID       g_RingBuffer   = NULL;
 HANDLE      g_hSection     = NULL;
 
+#define MF_RING_MDL_CHUNK_SIZE (4U * 1024U * 1024U)
+#define MF_MAX_RING_MDLS       32
+static PMDL  g_RingMdls[MF_MAX_RING_MDLS];
+static ULONG g_RingMdlCount = 0;
+
+static BOOLEAN MfSafeCopyKernel(PVOID dst, const VOID* src, SIZE_T len) {
+    if (!dst || !src || len == 0) return FALSE;
+    MM_COPY_ADDRESS addr;
+    addr.VirtualAddress = (PVOID)src;
+    SIZE_T copied = 0;
+    return NT_SUCCESS(MmCopyMemory(dst, addr, len, MM_COPY_MEMORY_VIRTUAL, &copied)) && copied == len;
+}
+
+static VOID MfUnlockRingBuffer(VOID) {
+    for (ULONG i = 0; i < g_RingMdlCount; i++) {
+        if (g_RingMdls[i]) {
+            MmUnlockPages(g_RingMdls[i]);
+            IoFreeMdl(g_RingMdls[i]);
+            g_RingMdls[i] = NULL;
+        }
+    }
+    g_RingMdlCount = 0;
+}
+
+static BOOLEAN MfLockRingBuffer(PVOID base, SIZE_T totalSize) {
+    g_RingMdlCount = 0;
+    SIZE_T offset = 0;
+    while (offset < totalSize) {
+        if (g_RingMdlCount >= MF_MAX_RING_MDLS) {
+            MfUnlockRingBuffer();
+            return FALSE;
+        }
+        SIZE_T chunk = totalSize - offset;
+        if (chunk > MF_RING_MDL_CHUNK_SIZE) chunk = MF_RING_MDL_CHUNK_SIZE;
+        PMDL mdl = IoAllocateMdl((PUCHAR)base + offset, (ULONG)chunk, FALSE, FALSE, NULL);
+        if (!mdl) {
+            MfUnlockRingBuffer();
+            return FALSE;
+        }
+        BOOLEAN locked = FALSE;
+        __try {
+            MmProbeAndLockPages(mdl, KernelMode, IoWriteAccess);
+            locked = TRUE;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            locked = FALSE;
+        }
+        if (!locked) {
+            IoFreeMdl(mdl);
+            MfUnlockRingBuffer();
+            return FALSE;
+        }
+        g_RingMdls[g_RingMdlCount++] = mdl;
+        offset += chunk;
+    }
+    return TRUE;
+}
+
 extern PCHAR  PsGetProcessImageFileName(PEPROCESS Process);
 extern HANDLE PsGetProcessInheritedFromUniqueProcessId(PEPROCESS Process);
 
@@ -96,6 +153,7 @@ static BOOLEAN MfStrEqualsCI(const UCHAR* a, const UCHAR* b) {
 static BOOLEAN MfIsTrackedPid(PSYSCALL_LOG_BUFFER logBuf, ULONG pid) {
     if (!logBuf || pid <= 4) return FALSE;
     LONG cnt = logBuf->PidCount;
+    if (cnt < 0) cnt = 0;
     if (cnt > MAX_TRACKED_PIDS) cnt = MAX_TRACKED_PIDS;
     for (LONG i = 0; i < cnt; i++) {
         if (logBuf->TrackedPids[i] == pid) return TRUE;
@@ -181,26 +239,45 @@ static __forceinline VOID MfCommitEntry(PSYSCALL_LOG_ENTRY e, ULONG ssn, ULONG s
 // ===================================================================
 static VOID QueryFileNameFallback(PFLT_CALLBACK_DATA Data, PUCHAR Dest) {
     Dest[0] = 0;
-    if (KeGetCurrentIrql() > APC_LEVEL) {
+    KIRQL irql = KeGetCurrentIrql();
+    if (irql >= DISPATCH_LEVEL) {
         RtlCopyMemory(Dest, "<HighIRQL>", 11);
         return;
     }
+    // FltGetFileNameInformation with QUERY_DEFAULT / NORMALIZED issues re-entrant
+    // filesystem IRPs and is ONLY legal at PASSIVE_LEVEL with IoGetTopLevelIrp() == NULL.
+    // At APC_LEVEL, under a top-level IRP, or during paging-file creates, restrict to
+    // cache-only opened name lookups to avoid FSD deadlocks, stack overflow, and 0xF5.
+    BOOLEAN allowQuery = (irql == PASSIVE_LEVEL) &&
+                         (IoGetTopLevelIrp() == NULL) &&
+                         !(Data->Iopb->MajorFunction == IRP_MJ_CREATE &&
+                           (Data->Iopb->OperationFlags & SL_OPEN_PAGING_FILE));
     PFLT_FILE_NAME_INFORMATION nameInfo = NULL;
-    NTSTATUS status = FltGetFileNameInformation(
-        Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo);
-    if (!NT_SUCCESS(status)) {
+    NTSTATUS status = STATUS_UNSUCCESSFUL;
+    if (allowQuery) {
         status = FltGetFileNameInformation(
-            Data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_DEFAULT, &nameInfo);
+            Data, FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_ALWAYS_ALLOW_CACHE_LOOKUP, &nameInfo);
+        if (!NT_SUCCESS(status)) {
+            status = FltGetFileNameInformation(
+                Data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_CACHE_ONLY, &nameInfo);
+        }
+    } else {
+        status = FltGetFileNameInformation(
+            Data, FLT_FILE_NAME_OPENED | FLT_FILE_NAME_QUERY_CACHE_ONLY, &nameInfo);
     }
     if (NT_SUCCESS(status) && nameInfo) {
         FltParseFileNameInformation(nameInfo);
-        ULONG len = nameInfo->Name.Length / sizeof(WCHAR);
-        if (len > MAX_PAYLOAD - 1) len = MAX_PAYLOAD - 1;
-        for (ULONG i = 0; i < len; i++) {
-            WCHAR w = nameInfo->Name.Buffer[i];
-            Dest[i] = (w < 0x80) ? (UCHAR)w : '?';
+        if (nameInfo->Name.Buffer && nameInfo->Name.Length > 0) {
+            ULONG len = nameInfo->Name.Length / sizeof(WCHAR);
+            if (len > MAX_PAYLOAD - 1) len = MAX_PAYLOAD - 1;
+            for (ULONG i = 0; i < len; i++) {
+                WCHAR w = nameInfo->Name.Buffer[i];
+                Dest[i] = (w < 0x80) ? (UCHAR)w : '?';
+            }
+            Dest[len] = '\0';
+        } else {
+            RtlCopyMemory(Dest, "<Unknown File>", 15);
         }
-        Dest[len] = '\0';
         FltReleaseFileNameInformation(nameInfo);
     } else {
         RtlCopyMemory(Dest, "<Unknown File>", 15);
@@ -259,6 +336,7 @@ static VOID CacheStreamFileName(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS F
 FLT_PREOP_CALLBACK_STATUS PreCreate(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECTS FltObjects, PVOID *CompletionContext) {
     UNREFERENCED_PARAMETER(FltObjects);
     UNREFERENCED_PARAMETER(CompletionContext);
+    if (Data->Iopb->OperationFlags & SL_OPEN_PAGING_FILE) return FLT_PREOP_SUCCESS_NO_CALLBACK;
     PSYSCALL_LOG_BUFFER logBuf = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
     if (!logBuf || !logBuf->CaptureEnabled) return FLT_PREOP_SUCCESS_NO_CALLBACK;
 
@@ -343,25 +421,35 @@ FLT_PREOP_CALLBACK_STATUS PreWrite(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJECT
     GetFileNameCached(Data, FltObjects, e->DataPayload);
 
     ULONG copyLen = writeLen > MAX_WRITTEN_DATA ? MAX_WRITTEN_DATA : writeLen;
-    if (copyLen > 0) {
-        __try {
-            PVOID writeBuf = Data->Iopb->Parameters.Write.WriteBuffer;
-            PMDL  mdl      = Data->Iopb->Parameters.Write.MdlAddress;
-            if (mdl) {
-                PUCHAR mdlBuf = (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
-                if (mdlBuf) {
-                    RtlCopyMemory(e->WrittenData, mdlBuf, copyLen);
+    if (copyLen > 0 && !(Data->Iopb->MinorFunction & (IRP_MN_MDL | IRP_MN_COMPLETE))) {
+        PVOID writeBuf = Data->Iopb->Parameters.Write.WriteBuffer;
+        PMDL  mdl      = Data->Iopb->Parameters.Write.MdlAddress;
+        if (mdl) {
+            if ((mdl->MdlFlags & (MDL_PAGES_LOCKED | MDL_SOURCE_IS_NONPAGED_POOL | MDL_MAPPED_TO_SYSTEM_VA)) != 0) {
+                ULONG mdlBytes = MmGetMdlByteCount(mdl);
+                if (copyLen > mdlBytes) copyLen = mdlBytes;
+                if (copyLen > 0) {
+                    PUCHAR mdlBuf = (PUCHAR)MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+                    if (mdlBuf) {
+                        RtlCopyMemory(e->WrittenData, mdlBuf, copyLen);
+                        e->WrittenDataLen = (USHORT)copyLen;
+                    }
+                }
+            }
+        } else if (writeBuf && KeGetCurrentIrql() <= APC_LEVEL) {
+            if (Data->RequestorMode == UserMode && !(Data->Flags & FLTFL_CALLBACK_DATA_SYSTEM_BUFFER)) {
+                __try {
+                    ProbeForRead(writeBuf, copyLen, 1);
+                    RtlCopyMemory(e->WrittenData, writeBuf, copyLen);
+                    e->WrittenDataLen = (USHORT)copyLen;
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    e->WrittenDataLen = 0;
+                }
+            } else {
+                if (MfSafeCopyKernel(e->WrittenData, writeBuf, copyLen)) {
                     e->WrittenDataLen = (USHORT)copyLen;
                 }
-            } else if (writeBuf) {
-                if (Data->RequestorMode == UserMode) {
-                    ProbeForRead(writeBuf, copyLen, 1);
-                }
-                RtlCopyMemory(e->WrittenData, writeBuf, copyLen);
-                e->WrittenDataLen = (USHORT)copyLen;
             }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            e->WrittenDataLen = 0;
         }
     }
     MfCommitEntry(e, 0xF02, seq);
@@ -390,14 +478,18 @@ FLT_PREOP_CALLBACK_STATUS PreSetInfo(PFLT_CALLBACK_DATA Data, PCFLT_RELATED_OBJE
         BOOLEAN isDelete = FALSE;
         PVOID ibuf = Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
         ULONG ilen = Data->Iopb->Parameters.SetFileInformation.Length;
-        if (ibuf && ilen >= 1) {
-            __try {
-                if (infoClass == FileDispositionInformation) {
-                    isDelete = (((PFILE_DISPOSITION_INFORMATION)ibuf)->DeleteFile != FALSE);
-                } else if (ilen >= sizeof(ULONG)) {
-                    isDelete = ((*(PULONG)ibuf & 0x1 /* FILE_DISPOSITION_DELETE */) != 0);
+        if (ibuf && ilen >= 1 && KeGetCurrentIrql() <= APC_LEVEL) {
+            if (infoClass == FileDispositionInformation) {
+                FILE_DISPOSITION_INFORMATION fdi = { 0 };
+                if (MfSafeCopyKernel(&fdi, ibuf, sizeof(fdi))) {
+                    isDelete = (fdi.DeleteFile != FALSE);
                 }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            } else if (ilen >= sizeof(ULONG)) {
+                ULONG dispFlags = 0;
+                if (MfSafeCopyKernel(&dispFlags, ibuf, sizeof(dispFlags))) {
+                    isDelete = ((dispFlags & 0x1 /* FILE_DISPOSITION_DELETE */) != 0);
+                }
+            }
         }
         if (isDelete) {
             e->EntryFlags |= ENTRY_FLAG_DELETE_SNAPSHOT;
@@ -573,10 +665,27 @@ static NTSTATUS OpenSharedMemory(VOID) {
         status = MmMapViewInSystemSpace(sectionObj, &g_RingBuffer, &viewSize);
         ObDereferenceObject(sectionObj);
         if (NT_SUCCESS(status) && g_RingBuffer) {
+            if (viewSize < sizeof(SYSCALL_LOG_BUFFER)) {
+                MmUnmapViewInSystemSpace(g_RingBuffer);
+                g_RingBuffer = NULL;
+                ZwClose(g_hSection);
+                g_hSection = NULL;
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            // Pin all pages of the mapped section in RAM so DISPATCH_LEVEL callbacks
+            // never take a hard page fault (0x0A / 0xD1) on trimmed system views.
+            if (!MfLockRingBuffer(g_RingBuffer, sizeof(SYSCALL_LOG_BUFFER))) {
+                MmUnmapViewInSystemSpace(g_RingBuffer);
+                g_RingBuffer = NULL;
+                ZwClose(g_hSection);
+                g_hSection = NULL;
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
             PSYSCALL_LOG_BUFFER lb = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
             if (lb->Magic != NANGA_SHARED_MAGIC || lb->Version != NANGA_SHARED_VERSION) {
                 DbgPrint("[Minifilter] ABI mismatch (magic=0x%08X ver=%lu, expected %lu)!\n",
                          lb->Magic, lb->Version, NANGA_SHARED_VERSION);
+                MfUnlockRingBuffer();
                 MmUnmapViewInSystemSpace(g_RingBuffer);
                 g_RingBuffer = NULL;
                 ZwClose(g_hSection);
@@ -612,6 +721,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         }
     }
     if (!NT_SUCCESS(status)) {
+        MfUnlockRingBuffer();
         if (g_RingBuffer) { MmUnmapViewInSystemSpace(g_RingBuffer); g_RingBuffer = NULL; }
         if (g_hSection)   { ZwClose(g_hSection); g_hSection = NULL; }
         return status;
@@ -629,6 +739,7 @@ NTSTATUS FilterUnload(FLT_FILTER_UNLOAD_FLAGS Flags) {
     }
     PVOID rb = InterlockedExchangePointer(&g_RingBuffer, NULL);
     MemoryBarrier();
+    MfUnlockRingBuffer();
     if (rb) MmUnmapViewInSystemSpace(rb);
     if (g_hSection) { ZwClose(g_hSection); g_hSection = NULL; }
     DbgPrint("[Minifilter] Nanga File System Sensor Unloaded.\n");
