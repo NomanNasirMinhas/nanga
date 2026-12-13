@@ -837,11 +837,19 @@ static void EmitAgentFrame(AgentSession* sess,
     EnterCriticalSection(&g_JsonLock);
     if (!g_JsonFile) { LeaveCriticalSection(&g_JsonLock); return; }
 
+    // Use FILETIME (100ns ticks since 1601) matching kernel KeQuerySystemTimePrecise
+    // so AGENT events align chronologically with kernel/FS/registry/network events.
+    FILETIME ft = {};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER uli = {};
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+
     // Common prefix
     fprintf(g_JsonFile,
         "{\"timestamp\":%llu,\"pid\":%lu,\"image\":\"%s\","
         "\"category\":\"AGENT\",\"event\":\"%s\"",
-        (unsigned long long)GetTickCount64(),
+        (unsigned long long)uli.QuadPart,
         (unsigned long)pid,
         EscapeJsonStr(image).c_str(),
         event);
@@ -857,23 +865,32 @@ static void EmitAgentFrame(AgentSession* sess,
         }
     }
 
-    // Event-specific body
+    // Event-specific body — always populate "payload" consistently alongside
+    // "data"/"host" so downstream analyzers and graphs see every agent payload.
     if (AgentEventHasHexBody(hdr.event)) {
         // Raw bytes, hex-encoded.  Lossless round-trip; client can decode
         // and reconstruct the full byte stream by sorting on (stream_id, seq).
         std::string hex;
         HexEncode(payload.data(), payload.size(), hex);
-        fprintf(g_JsonFile, ",\"bytes_len\":%zu,\"data\":\"%s\"",
-                payload.size(), hex.c_str());
-    } else if (hdr.event == AGENT_EV_DLL_LOAD || hdr.event == AGENT_EV_PROC_SPAWN) {
-        // ASCII string — pass through JSON escaping.
+        fprintf(g_JsonFile, ",\"bytes_len\":%zu,\"data\":\"%s\",\"payload\":\"%s\"",
+                payload.size(), hex.c_str(),
+                EscapeJsonStr(hostFromMap).c_str());
+    } else if (hdr.event == AGENT_EV_DLL_LOAD ||
+               hdr.event == AGENT_EV_PROC_SPAWN ||
+               hdr.event == AGENT_EV_DNS_QUERY) {
+        // ASCII/UTF-8 string — pass through JSON escaping.
         std::string s((const char*)payload.data(), payload.size());
-        fprintf(g_JsonFile, ",\"data\":\"%s\"",
-                EscapeJsonStr(s).c_str());
+        std::string esc = EscapeJsonStr(s);
+        fprintf(g_JsonFile, ",\"data\":\"%s\",\"payload\":\"%s\"",
+                esc.c_str(), esc.c_str());
     } else if (hdr.event == AGENT_EV_TLS_HOST) {
-        // Host already emitted via the "host" field above; no extra body.
+        // Also emit "payload" alongside "host" for uniform indexing.
+        fprintf(g_JsonFile, ",\"payload\":\"%s\"",
+                EscapeJsonStr(hostFromMap).c_str());
+    } else {
+        fprintf(g_JsonFile, ",\"payload\":\"\"");
     }
-    // AGENT_ONLINE: no extra body.
+    // AGENT_ONLINE: empty payload.
 
     fputs("}\n", g_JsonFile);
     fflush(g_JsonFile);

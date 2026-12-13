@@ -19,12 +19,20 @@ const state = {
   excludedPids: new Set(),
   procRoleFilter: "all",
   selectedGraphPid: null,
+  graphSelection: null, // { type: 'process', pid } | { type: 'edge', edge } | { type: 'resource', id }
+  graphInspTab: "overview", // 'overview' | 'ops'
+  graphInspCat: "ALL",
+  graphInspDataOnly: false,
   graphTransform: { x: 24, y: 24, scale: 1 },
   graphBounds: { w: 800, h: 400 },
   tlOffset: 0,
   tlLimit: 100,
   tlTotal: 0,
   tlRows: [],
+  tlPairSrcPid: null,
+  tlPairDstPid: null,
+  tlResourceTarget: null,
+  tlContextLabel: "",
   currentDump: null,
   dumpViewMode: "hex",
 };
@@ -93,7 +101,210 @@ function roleBadgeHtml(role) {
   if (role === "child") return `<span class="tag tag-cyan">CHILD</span>`;
   if (role === "injected") return `<span class="tag tag-red">INJECTED</span>`;
   if (role === "interacted") return `<span class="tag tag-amber">INTERACTED</span>`;
+  if (role === "file") return `<span class="tag tag-green">FILE</span>`;
+  if (role === "registry") return `<span class="tag tag-purple">REGISTRY</span>`;
+  if (role === "network") return `<span class="tag tag-cyan">NETWORK</span>`;
+  if (role === "driver") return `<span class="tag tag-orange">DRIVER</span>`;
   return `<span class="tag tag-slate">PROCESS</span>`;
+}
+
+function fmtEventTs(ts) {
+  const n = Number(ts || 0);
+  if (!n) return "-";
+  // Windows FILETIME (100ns ticks since 1601-01-01): > 1e17
+  if (n > 100000000000000000) {
+    const ms = Math.floor(n / 10000) - 11644473600000;
+    const d = new Date(ms);
+    if (!Number.isNaN(d.getTime())) {
+      const iso = d.toISOString();
+      return iso.slice(11, 23) + "Z";
+    }
+  }
+  return String(n);
+}
+
+function hexToDumpText(hexStr, maxBytes = 1024) {
+  if (!hexStr) return "";
+  const clean = String(hexStr).trim();
+  if (clean.length < 2 || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean.slice(0, 64))) {
+    return clean;
+  }
+  const totalBytes = clean.length / 2;
+  const viewBytes = Math.min(totalBytes, maxBytes);
+  const lines = [];
+  for (let off = 0; off < viewBytes; off += 16) {
+    let hexPart = "";
+    let ascPart = "";
+    for (let j = 0; j < 16; j++) {
+      if (off + j < viewBytes) {
+        const b = parseInt(clean.substr((off + j) * 2, 2), 16);
+        hexPart += b.toString(16).toUpperCase().padStart(2, "0") + " ";
+        ascPart += b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : ".";
+      } else {
+        hexPart += "   ";
+      }
+    }
+    lines.push(`${off.toString(16).toUpperCase().padStart(8, "0")}  ${hexPart} ${ascPart}`);
+  }
+  if (totalBytes > viewBytes) {
+    lines.push(`... (${totalBytes - viewBytes} more bytes truncated in preview; copy full hex or inspect raw JSONL)`);
+  }
+  return lines.join("\n");
+}
+
+function renderKvTableHtml(obj) {
+  if (!obj || typeof obj !== "object") return "";
+  const entries = Object.entries(obj);
+  if (!entries.length) return "";
+  return `<table class="ev-kv-tbl"><tbody>${entries.map(([k, v]) =>
+    `<tr><td>${esc(k)}</td><td>${esc(typeof v === "object" ? JSON.stringify(v) : v)}</td></tr>`
+  ).join("")}</tbody></table>`;
+}
+
+async function openDumpByFilename(filename) {
+  if (!filename || !state.currentSessionDir) return;
+  const base = String(filename).split(/[\\/]/).pop();
+  switchSessionTab("dumps");
+  try {
+    state.currentDump = await invoke("read_dump_preview", {
+      runDir: state.currentSessionDir,
+      filename: base,
+      maxBytes: 4096,
+    });
+    renderDumpViewer();
+  } catch (e) {
+    toast("Dump preview error: " + e, true);
+  }
+}
+
+function renderFullEventInspector(container, row, opts = {}) {
+  let paramsObj = null;
+  let returnsObj = null;
+  let stackArr = null;
+  try { if (row.params_json) paramsObj = JSON.parse(row.params_json); } catch (_) {}
+  try { if (row.returns_json) returnsObj = JSON.parse(row.returns_json); } catch (_) {}
+  try { if (row.call_stack_json) stackArr = JSON.parse(row.call_stack_json); } catch (_) {}
+
+  const flags = [];
+  if (row.direct_syscall) flags.push('<span class="tag tag-red">DIRECT SYSCALL</span>');
+  if (row.indirect_syscall) flags.push('<span class="tag tag-red">INDIRECT SYSCALL</span>');
+  if (row.unbacked_caller) flags.push('<span class="tag tag-amber">UNBACKED CALLER</span>');
+  if (row.ppid_spoofed) flags.push(`<span class="tag tag-red">PPID SPOOFED (real=${row.real_creator_pid || 0})</span>`);
+  if (row.driver_origin) flags.push('<span class="tag tag-orange">DRIVER ORIGIN</span>');
+  if (row.direct) flags.push('<span class="tag tag-red">DIRECT CROSS-PROC</span>');
+  if (row.scope === "remote") flags.push('<span class="tag tag-amber">REMOTE</span>');
+  if (row.wow64) flags.push('<span class="tag tag-cyan">WoW64</span>');
+
+  const rawHex = row.written_data || row.agent_data || "";
+  const decodedTxt = row.written_data_text || "";
+  const dumpBase = row.dump_file ? String(row.dump_file).split(/[\\/]/).pop() : "";
+  const uid = `ev_${row.line_no}_${Math.floor(Math.random() * 1e6)}`;
+
+  const stCls = (row.status_name || "").includes("SUCCESS") ? "tag-green" : row.status_name ? "tag-amber" : "tag-slate";
+
+  container.innerHTML = `
+    <div class="ev-insp">
+      <div class="ev-insp-head">
+        <div class="ev-insp-title">#${row.line_no} · ${esc(row.event)} <span class="tag tag-slate">${esc(row.category)}</span></div>
+        <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
+          ${row.status_name || row.status ? `<span class="tag ${stCls}">${esc(row.status_name || row.status)}${row.status && row.status_name ? ` (${esc(row.status)})` : ""}</span>` : ""}
+          ${row.bytes_len ? `<span class="tag tag-purple">DATA ${Number(row.bytes_len).toLocaleString()} B</span>` : ""}
+          ${dumpBase ? `<span class="tag tag-red">DUMP</span>` : ""}
+          ${flags.join("")}
+        </div>
+        ${opts.compact ? "" : `
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:3px">
+          ${row.pid ? `<button class="btn btn-xs" id="${uid}-graph">Show PID ${row.pid} in Graph</button>` : ""}
+          ${row.pid ? `<button class="btn btn-xs btn-danger" id="${uid}-excl">Exclude PID ${row.pid}</button>` : ""}
+          ${dumpBase ? `<button class="btn btn-xs btn-primary" id="${uid}-dump">Inspect Dump (${esc(dumpBase)})</button>` : ""}
+          <button class="btn btn-xs" id="${uid}-copy">Copy Raw JSONL</button>
+        </div>`}
+      </div>
+
+      <table class="ev-kv-tbl"><tbody>
+        <tr><td>Timestamp</td><td>${esc(fmtEventTs(row.timestamp))} <span class="muted">(${row.timestamp || 0})</span></td></tr>
+        <tr><td>Process</td><td><strong>${esc(row.image || "")}</strong> (PID ${row.pid || 0}${row.tid ? `, TID ${row.tid}` : ""})</td></tr>
+        ${row.ppid ? `<tr><td>Parent</td><td>${esc(row.parent_image || "")} (PPID ${row.ppid})</td></tr>` : ""}
+        ${row.target_pid ? `<tr><td>Target</td><td><strong>${esc(row.target_image || "")}</strong> (PID ${row.target_pid})</td></tr>` : ""}
+        ${row.ssn ? `<tr><td>SSN</td><td>${row.ssn} (0x${Number(row.ssn).toString(16).toUpperCase()})</td></tr>` : ""}
+        ${row.user_rip ? `<tr><td>User RIP</td><td>${esc(row.user_rip)}</td></tr>` : ""}
+        ${row.host ? `<tr><td>Host / SNI</td><td>${esc(row.host)}${row.stream_id ? ` · stream ${esc(row.stream_id)}` : ""}</td></tr>` : ""}
+        ${row.dump_file ? `<tr><td>Dump File</td><td><button class="pid-link" id="${uid}-dump2">${esc(row.dump_file)}</button></td></tr>` : ""}
+      </tbody></table>
+
+      ${row.payload ? `
+        <div class="ev-insp-sec">
+          <div class="ev-insp-sec-head"><span class="ev-insp-sec-title">Payload / Target Object</span></div>
+          <pre class="ev-pre">${esc(row.payload)}</pre>
+        </div>` : ""}
+
+      ${paramsObj && Object.keys(paramsObj).length ? `
+        <div class="ev-insp-sec">
+          <div class="ev-insp-sec-head"><span class="ev-insp-sec-title">Decoded Parameters (${Object.keys(paramsObj).length})</span></div>
+          ${renderKvTableHtml(paramsObj)}
+        </div>` : (row.params_json ? `
+        <div class="ev-insp-sec">
+          <div class="ev-insp-sec-head"><span class="ev-insp-sec-title">Parameters</span></div>
+          <pre class="ev-pre">${esc(row.params_json)}</pre>
+        </div>` : "")}
+
+      ${returnsObj && Object.keys(returnsObj).length ? `
+        <div class="ev-insp-sec">
+          <div class="ev-insp-sec-head"><span class="ev-insp-sec-title">Return Values</span></div>
+          ${renderKvTableHtml(returnsObj)}
+        </div>` : ""}
+
+      ${rawHex || decodedTxt ? `
+        <div class="ev-insp-sec">
+          <div class="ev-insp-sec-head">
+            <span class="ev-insp-sec-title">Captured Data Payload (${Number(row.bytes_len || Math.floor(rawHex.length / 2)).toLocaleString()} B)</span>
+            <div style="display:flex;gap:4px">
+              ${decodedTxt ? `<button class="btn btn-xs active" id="${uid}-mode-txt">Decoded</button>` : ""}
+              ${rawHex ? `<button class="btn btn-xs ${decodedTxt ? "" : "active"}" id="${uid}-mode-hex">Hex Dump</button>` : ""}
+              ${rawHex ? `<button class="btn btn-xs" id="${uid}-copy-hex">Copy Hex</button>` : ""}
+            </div>
+          </div>
+          <pre class="ev-pre" id="${uid}-data-pre">${esc(decodedTxt || hexToDumpText(rawHex))}</pre>
+        </div>` : ""}
+
+      ${stackArr && stackArr.length ? `
+        <div class="ev-insp-sec">
+          <div class="ev-insp-sec-head"><span class="ev-insp-sec-title">User Call Stack (${stackArr.length} frames)</span></div>
+          <pre class="ev-pre">${esc(stackArr.map((f, i) => `#${i}  ${f}`).join("\n"))}</pre>
+        </div>` : ""}
+
+      <details class="ev-insp-sec">
+        <summary class="ev-insp-sec-title" style="cursor:pointer">Verbatim JSONL Record</summary>
+        <pre class="ev-pre" style="margin-top:5px">${esc(row.raw_json || JSON.stringify(row, null, 2))}</pre>
+      </details>
+    </div>
+  `;
+
+  const bindClick = (id, fn) => { const el = $(id); if (el) el.addEventListener("click", fn); };
+  bindClick(`${uid}-graph`, () => jumpToGraphPid(row.pid));
+  bindClick(`${uid}-excl`, () => toggleExcludePid(row.pid, false));
+  bindClick(`${uid}-dump`, () => openDumpByFilename(row.dump_file));
+  bindClick(`${uid}-dump2`, () => openDumpByFilename(row.dump_file));
+  bindClick(`${uid}-copy`, () => {
+    navigator.clipboard.writeText(row.raw_json || JSON.stringify(row));
+    toast("Copied raw JSONL record.");
+  });
+  bindClick(`${uid}-copy-hex`, () => {
+    navigator.clipboard.writeText(rawHex);
+    toast("Copied hex payload.");
+  });
+  bindClick(`${uid}-mode-txt`, () => {
+    const pre = $(`${uid}-data-pre`);
+    if (pre) pre.textContent = decodedTxt || "(no text decoded)";
+    $(`${uid}-mode-txt`)?.classList.add("active");
+    $(`${uid}-mode-hex`)?.classList.remove("active");
+  });
+  bindClick(`${uid}-mode-hex`, () => {
+    const pre = $(`${uid}-data-pre`);
+    if (pre) pre.textContent = hexToDumpText(rawHex);
+    $(`${uid}-mode-hex`)?.classList.add("active");
+    $(`${uid}-mode-txt`)?.classList.remove("active");
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -596,9 +807,15 @@ function renderLiveWidgets() {
 // ---------------------------------------------------------------------------
 function getGraphData() {
   const b = state.currentBundle;
-  if (!b) return { root_pid: 0, nodes: [], edges: [] };
-  if (b.process_graph && Array.isArray(b.process_graph.nodes)) return b.process_graph;
-  return { root_pid: 0, nodes: [], edges: [] };
+  if (!b) return { root_pid: 0, nodes: [], edges: [], resource_nodes: [], resource_edges: [] };
+  if (b.process_graph && Array.isArray(b.process_graph.nodes)) {
+    return {
+      resource_nodes: [],
+      resource_edges: [],
+      ...b.process_graph,
+    };
+  }
+  return { root_pid: 0, nodes: [], edges: [], resource_nodes: [], resource_edges: [] };
 }
 
 function getProcNameByPid(pid) {
@@ -680,14 +897,76 @@ function refreshSessionFilteredViews() {
   }
 }
 
-function jumpToTimelinePid(pid) {
+function clearTimelineScope() {
+  state.tlPairSrcPid = null;
+  state.tlPairDstPid = null;
+  state.tlResourceTarget = null;
+  state.tlContextLabel = "";
+  updateTimelineContextBar();
+}
+
+function updateTimelineContextBar() {
+  const bar = $("tl-context-bar");
+  const lbl = $("tl-context-label");
+  if (!bar || !lbl) return;
+  if (state.tlContextLabel) {
+    lbl.textContent = state.tlContextLabel;
+    bar.classList.remove("hidden");
+  } else {
+    bar.classList.add("hidden");
+    lbl.textContent = "";
+  }
+}
+
+function jumpToTimelinePid(pid, category = "ALL") {
+  clearTimelineScope();
   $("tl-pid").value = String(pid);
+  $("tl-cat").value = category || "ALL";
+  $("tl-data-only").checked = false;
+  state.tlOffset = 0;
+  switchSessionTab("timeline");
+}
+
+function jumpToTimelineEdge(edge) {
+  clearTimelineScope();
+  $("tl-cat").value = "ALL";
+  $("tl-search").value = "";
+  $("tl-data-only").checked = false;
+  $("tl-evasion").checked = false;
+  $("tl-remote").checked = false;
+  if (edge.dst_resource) {
+    const g = getGraphData();
+    const rn = (g.resource_nodes || []).find((r) => r.id === edge.dst_resource);
+    const full = rn ? rn.full : edge.dst_resource;
+    $("tl-pid").value = String(edge.src || "");
+    state.tlResourceTarget = full;
+    state.tlContextLabel = `Edge Ops: ${getProcNameByPid(edge.src)}(${edge.src}) → [${edge.kind.toUpperCase()}] ${full}`;
+  } else {
+    $("tl-pid").value = "";
+    state.tlPairSrcPid = edge.src;
+    state.tlPairDstPid = edge.dst;
+    state.tlContextLabel = `Edge Ops: ${getProcNameByPid(edge.src)}(${edge.src}) → ${getProcNameByPid(edge.dst)}(${edge.dst}) [${edge.kind.toUpperCase()}]`;
+  }
+  updateTimelineContextBar();
+  state.tlOffset = 0;
+  switchSessionTab("timeline");
+}
+
+function jumpToTimelineResource(rn) {
+  clearTimelineScope();
+  $("tl-pid").value = "";
+  $("tl-cat").value = "ALL";
+  $("tl-search").value = "";
+  state.tlResourceTarget = rn.full;
+  state.tlContextLabel = `Resource Ops [${rn.kind.toUpperCase()}]: ${rn.full}`;
+  updateTimelineContextBar();
   state.tlOffset = 0;
   switchSessionTab("timeline");
 }
 
 function jumpToGraphPid(pid) {
   state.selectedGraphPid = pid;
+  state.graphSelection = { type: "process", pid };
   switchSessionTab("processes");
   renderProcessGraph();
   renderGraphInspector();
@@ -701,10 +980,21 @@ async function openSession(runDir) {
     state.excludedPids = new Set();
     state.procRoleFilter = "all";
     document.querySelectorAll("#sess-proc-role-filters .fpill").forEach((b) => b.classList.toggle("active", b.dataset.rfilter === "all"));
-    state.selectedGraphPid = (bundle.process_graph && bundle.process_graph.root_pid) || null;
+    const rootPid = (bundle.process_graph && bundle.process_graph.root_pid) || null;
+    state.selectedGraphPid = rootPid;
+    state.graphSelection = rootPid ? { type: "process", pid: rootPid } : null;
+    state.graphInspTab = "overview";
+    state.graphInspCat = "ALL";
+    state.graphInspDataOnly = false;
     state.currentDump = null;
     state.tlOffset = 0;
+    clearTimelineScope();
     $("tl-pid").value = "";
+    $("tl-cat").value = "ALL";
+    $("tl-search").value = "";
+    $("tl-data-only").checked = false;
+    $("tl-evasion").checked = false;
+    $("tl-remote").checked = false;
     $("dump-viewer-title").textContent = "Hex & Strings Inspector";
     $("dump-viewer-body").textContent = "Select a dumped .bin file on the left to inspect its hex bytes and extracted strings.";
     renderSessionList();
@@ -760,7 +1050,7 @@ function renderOverviewTab() {
   const sum = b.summary || {};
   const g = getGraphData();
   const visibleNodes = g.nodes.filter((n) => !state.excludedPids.has(n.pid));
-  const rawTotalEvents = sum.total_events ?? sum.stats?.total_events ?? 0;
+  const rawTotalEvents = sum.total_events ?? sum.stats?.total_events ?? g.total_events ?? 0;
   const excludedEventSum = g.nodes
     .filter((n) => state.excludedPids.has(n.pid))
     .reduce((acc, n) => acc + (n.event_count || 0), 0);
@@ -769,13 +1059,14 @@ function renderOverviewTab() {
   const visibleAlerts = (b.alerts || []).filter((a) => !state.excludedPids.has(Number(a.pid || 0)));
   const visibleStreams = (b.http_streams || []).filter((s) => !state.excludedPids.has(Number(s.pid || 0)));
   const injCount = visibleNodes.filter((n) => (n.roles || []).includes("injected")).length;
+  const dataPayloadEvents = sum.payload_events ?? g.payload_events ?? 0;
 
   $("ov-kpis").innerHTML = [
     ["Visible Events", Number(totalEvents).toLocaleString(), ""],
     ["Processes", `${visibleNodes.length}${state.excludedPids.size ? ` (-${state.excludedPids.size})` : ""}`, "cyan"],
+    ["Data Payloads", Number(dataPayloadEvents).toLocaleString(), dataPayloadEvents > 0 ? "cyan" : ""],
     ["Injected Targets", injCount, injCount > 0 ? "red" : ""],
-    ["Alerts", visibleAlerts.length, visibleAlerts.length > 0 ? "red" : ""],
-    ["MITRE Hits", Object.keys(sum.mitre_attack || {}).length, "amber"],
+    ["Alerts / MITRE", `${visibleAlerts.length} / ${Object.keys(sum.mitre_attack || {}).length}`, visibleAlerts.length > 0 ? "red" : "amber"],
     ["Streams / Dumps", `${visibleStreams.length} / ${(b.dumps || []).length}`, ""],
   ].map(([l, v, cls]) => `<div class="kpi"><div class="kpi-label">${l}</div><div class="kpi-val ${cls}">${v}</div></div>`).join("");
 
@@ -849,10 +1140,22 @@ function renderProcessGraph() {
   const showChild = $("gr-show-child").checked;
   const showInjected = $("gr-show-injected").checked;
   const showInteracted = $("gr-show-interacted").checked;
+  const showFile = $("gr-show-file").checked;
+  const showRegistry = $("gr-show-registry").checked;
+  const showNetwork = $("gr-show-network").checked;
+  const showDriver = $("gr-show-driver").checked;
   const hideExcluded = $("gr-hide-excluded").checked;
 
-  const nodes = g.nodes.filter((n) => !(hideExcluded && state.excludedPids.has(n.pid)));
+  const nodes = (g.nodes || []).filter((n) => !(hideExcluded && state.excludedPids.has(n.pid)));
   const nodeMap = new Map(nodes.map((n) => [n.pid, n]));
+
+  const statsEl = $("gr-stats");
+  if (statsEl) {
+    const rCnt = (g.resource_nodes || []).length;
+    const pCnt = g.payload_events || 0;
+    const src = g.source ? ` · src: ${g.source}` : "";
+    statsEl.textContent = `${nodes.length} procs · ${(g.edges || []).length} proc edges · ${rCnt} resources · ${pCnt.toLocaleString()} data payloads${src} — Click any node or edge for op-by-op events`;
+  }
 
   if (!nodes.length) {
     svg.innerHTML = "";
@@ -861,7 +1164,7 @@ function renderProcessGraph() {
   }
   empty.classList.add("hidden");
 
-  const visibleEdges = g.edges.filter((e) => {
+  const visibleEdges = (g.edges || []).filter((e) => {
     if (!nodeMap.has(e.src) || !nodeMap.has(e.dst)) return false;
     if (e.kind === "child" && !showChild) return false;
     if (e.kind === "injected" && !showInjected) return false;
@@ -869,10 +1172,26 @@ function renderProcessGraph() {
     return true;
   });
 
+  // Resource edges & nodes filtered by layer checkboxes + visible processes
+  const resKindAllowed = (k) =>
+    (k === "file" && showFile) ||
+    (k === "registry" && showRegistry) ||
+    (k === "network" && showNetwork) ||
+    (k === "driver" && showDriver);
+
+  const resNodeById = new Map((g.resource_nodes || []).map((r) => [r.id, r]));
+  const visibleResEdges = (g.resource_edges || []).filter((e) => {
+    if (!nodeMap.has(e.src) || !resNodeById.has(e.dst_resource)) return false;
+    if (hideExcluded && state.excludedPids.has(e.src)) return false;
+    return resKindAllowed(e.kind);
+  });
+  const activeResIds = new Set(visibleResEdges.map((e) => e.dst_resource));
+  const visibleResNodes = (g.resource_nodes || []).filter((r) => activeResIds.has(r.id));
+
   // Build parent-child hierarchy for left-to-right tree layout
   const childAdj = new Map();
   const hasParent = new Set();
-  for (const e of g.edges) {
+  for (const e of g.edges || []) {
     if (e.kind === "child" && nodeMap.has(e.src) && nodeMap.has(e.dst)) {
       if (!childAdj.has(e.src)) childAdj.set(e.src, []);
       childAdj.get(e.src).push(e.dst);
@@ -880,7 +1199,6 @@ function renderProcessGraph() {
     }
   }
 
-  // Classify tree vs external targets (injected/interacted nodes not in parent-child chain)
   const treePids = new Set();
   const rootCandidates = [];
   if (g.root_pid && nodeMap.has(g.root_pid)) rootCandidates.push(g.root_pid);
@@ -894,12 +1212,15 @@ function renderProcessGraph() {
     }
   }
 
-  const NODE_W = 224;
-  const NODE_H = 74;
-  const COL_GAP = 104;
+  const NODE_W = 228;
+  const NODE_H = 76;
+  const RES_W = 220;
+  const RES_H = 52;
+  const COL_GAP = 108;
   const ROW_GAP = 22;
 
   const pos = new Map();
+  const resPos = new Map();
   let curY = 20;
   let maxDepth = 0;
 
@@ -924,14 +1245,12 @@ function renderProcessGraph() {
     layoutSubtree(r, 0);
     curY += 10;
   }
-  // Catch any cycle/orphan tree nodes
   for (const n of nodes) {
     if (!treePids.has(n.pid) && (hasParent.has(n.pid) || (childAdj.get(n.pid)?.length))) {
       layoutSubtree(n.pid, 0);
     }
   }
 
-  // Place external injected/interacted targets neatly in a right-hand column
   const externals = nodes.filter((n) => !treePids.has(n.pid));
   externals.sort((a, b) => {
     const ai = (a.roles || []).includes("injected") ? 0 : 1;
@@ -940,60 +1259,109 @@ function renderProcessGraph() {
     return (b.event_count || 0) - (a.event_count || 0);
   });
 
+  let nextColIdx = maxDepth + 1;
   if (externals.length) {
-    const extColX = 20 + (maxDepth + 1) * (NODE_W + COL_GAP) + 30;
+    const extColX = 20 + nextColIdx * (NODE_W + COL_GAP) + 20;
     let extY = 20;
     for (const ext of externals) {
       pos.set(ext.pid, { x: extColX, y: extY });
       extY += NODE_H + ROW_GAP;
     }
     if (extY > curY) curY = extY;
+    nextColIdx += 1;
   }
 
-  let maxX = 260;
-  let maxY = Math.max(140, curY + 16);
+  // Place resource nodes cleanly in right-hand column(s), sorted by kind & activity
+  if (visibleResNodes.length) {
+    const kindOrder = { network: 0, driver: 1, file: 2, registry: 3 };
+    const sortedRes = [...visibleResNodes].sort((a, b) => {
+      const ka = kindOrder[a.kind] ?? 9;
+      const kb = kindOrder[b.kind] ?? 9;
+      if (ka !== kb) return ka - kb;
+      return (b.payload_count - a.payload_count) || (b.count - a.count);
+    });
+    const resColX = 20 + nextColIdx * (NODE_W + COL_GAP) + 34;
+    let ry = 20;
+    for (const rn of sortedRes) {
+      resPos.set(rn.id, { x: resColX, y: ry });
+      ry += RES_H + 14;
+    }
+    if (ry > curY) curY = ry;
+  }
+
+  let maxX = 280;
+  let maxY = Math.max(160, curY + 20);
   for (const p of pos.values()) {
     if (p.x + NODE_W + 30 > maxX) maxX = p.x + NODE_W + 30;
     if (p.y + NODE_H + 30 > maxY) maxY = p.y + NODE_H + 30;
   }
+  for (const p of resPos.values()) {
+    if (p.x + RES_W + 30 > maxX) maxX = p.x + RES_W + 30;
+    if (p.y + RES_H + 30 > maxY) maxY = p.y + RES_H + 30;
+  }
   state.graphBounds = { w: maxX, h: maxY };
 
-  const sel = state.selectedGraphPid;
-  const connectedPids = new Set();
-  if (sel) {
-    connectedPids.add(sel);
-    for (const e of visibleEdges) {
-      if (e.src === sel || e.dst === sel) {
-        connectedPids.add(e.src);
-        connectedPids.add(e.dst);
-      }
-    }
-  }
+  const sel = state.graphSelection;
+  const selPid = sel?.type === "process" ? sel.pid : null;
+  const selResId = sel?.type === "resource" ? sel.id : null;
+  const selEdgeKey = sel?.type === "edge"
+    ? (sel.edge.dst_resource ? `r:${sel.edge.src}:${sel.edge.dst_resource}:${sel.edge.kind}` : `p:${sel.edge.src}:${sel.edge.dst}:${sel.edge.kind}`)
+    : null;
 
-  const edgeColor = { child: "#38bdf8", injected: "#ef4444", interacted: "#f59e0b" };
+  const connectedPids = new Set();
+  const connectedRes = new Set();
+  if (selPid) {
+    connectedPids.add(selPid);
+    for (const e of visibleEdges) {
+      if (e.src === selPid || e.dst === selPid) { connectedPids.add(e.src); connectedPids.add(e.dst); }
+    }
+    for (const e of visibleResEdges) {
+      if (e.src === selPid) connectedRes.add(e.dst_resource);
+    }
+  } else if (selResId) {
+    connectedRes.add(selResId);
+    for (const e of visibleResEdges) {
+      if (e.dst_resource === selResId) connectedPids.add(e.src);
+    }
+  } else if (sel?.type === "edge") {
+    connectedPids.add(sel.edge.src);
+    if (sel.edge.dst) connectedPids.add(sel.edge.dst);
+    if (sel.edge.dst_resource) connectedRes.add(sel.edge.dst_resource);
+  }
+  const hasSel = Boolean(sel);
+
+  const edgeColor = {
+    child: "#38bdf8",
+    injected: "#ef4444",
+    interacted: "#f59e0b",
+    file: "#10b981",
+    registry: "#a855f7",
+    network: "#60a5fa",
+    driver: "#fb923c",
+  };
   const roleStripe = { root: "#6366f1", child: "#38bdf8", injected: "#ef4444", interacted: "#f59e0b", other: "#64748b" };
 
-  // Build SVG edges
-  const edgesSvg = visibleEdges.map((e) => {
+  // Build Process-to-Process SVG edges (clickable!)
+  const procEdgesSvg = visibleEdges.map((e, idx) => {
     const p1 = pos.get(e.src);
     const p2 = pos.get(e.dst);
     if (!p1 || !p2) return "";
-    const isHi = sel && (e.src === sel || e.dst === sel);
-    const isDim = sel && !isHi;
+    const ek = `p:${e.src}:${e.dst}:${e.kind}`;
+    const isExactSel = selEdgeKey === ek;
+    const isHi = isExactSel || (selPid && (e.src === selPid || e.dst === selPid));
+    const isDim = hasSel && !isHi;
     const x1 = p1.x + NODE_W;
     const y1 = p1.y + NODE_H / 2 + (e.kind === "injected" ? -8 : e.kind === "interacted" ? 8 : 0);
     const x2 = p2.x;
     const y2 = p2.y + NODE_H / 2 + (e.kind === "injected" ? -8 : e.kind === "interacted" ? 8 : 0);
 
-    let d;
-    let lx, ly;
+    let d, lx, ly;
     if (x2 >= x1 - 10) {
       const dx = Math.max(40, (x2 - x1) * 0.48);
       d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
       lx = (x1 + x2) / 2;
       ly = (y1 + y2) / 2 - 5;
     } else {
-      // Back-edge or same-column arc
       const arcX = Math.max(p1.x, p2.x) + NODE_W + 46;
       d = `M ${x1} ${y1} C ${arcX} ${y1}, ${arcX} ${y2}, ${p2.x + NODE_W} ${y2}`;
       lx = arcX - 8;
@@ -1002,35 +1370,63 @@ function renderProcessGraph() {
 
     const dash = e.kind === "injected" ? `stroke-dasharray="6 3"` : e.kind === "interacted" ? `stroke-dasharray="2 3"` : "";
     const strokeW = e.kind === "injected" ? 2.3 : e.kind === "child" ? 2 : 1.7;
-    const marker = `url(#arrow-${e.kind})`;
     const labelText = e.kind === "child"
-      ? (e.spoofed ? "SPOOFED SPAWN" : "")
+      ? (e.spoofed ? "SPOOFED SPAWN" : (e.count > 1 ? `SPAWN ×${e.count}` : "SPAWN"))
       : `${(e.apis || []).slice(0, 2).map(shortApi).join("+")}${e.count > 1 ? ` ×${e.count}` : ""}`;
+    const col = edgeColor[e.kind] || "#64748b";
 
     return `
-      <g class="g-edge-group">
-        <path class="g-edge ${isDim ? "dimmed" : ""} ${isHi ? "hi" : ""}"
-              d="${d}" stroke="${edgeColor[e.kind] || "#64748b"}" stroke-width="${strokeW}"
-              ${dash} marker-end="${marker}" opacity="${isDim ? 0.12 : 0.85}" />
+      <g class="g-edge-group" data-proc-edge-idx="${idx}">
+        <path class="g-edge-hit" d="${d}" />
+        <path class="g-edge ${isDim ? "dimmed" : ""} ${isHi ? "hi" : ""} ${isExactSel ? "selected" : ""}"
+              d="${d}" stroke="${col}" stroke-width="${strokeW}"
+              ${dash} marker-end="url(#arrow-${e.kind})" opacity="${isDim ? 0.12 : 0.88}" />
         ${labelText ? `
-          <g opacity="${isDim ? 0.12 : 0.95}">
-            <rect x="${lx - Math.min(82, labelText.length * 3.4 + 8)}" y="${ly - 9}"
-                  width="${Math.min(164, labelText.length * 6.8 + 16)}" height="16" rx="4"
-                  fill="#0b1222" stroke="${edgeColor[e.kind]}" stroke-width="0.9" />
-            <text x="${lx}" y="${ly + 2.5}" text-anchor="middle" fill="${edgeColor[e.kind]}"
-                  font-family="Cascadia Code, Consolas, monospace" font-size="9.5" font-weight="700">${esc(labelText.slice(0, 24))}</text>
+          <g opacity="${isDim ? 0.14 : 0.96}">
+            <rect x="${lx - Math.min(86, labelText.length * 3.4 + 8)}" y="${ly - 9}"
+                  width="${Math.min(172, labelText.length * 6.8 + 16)}" height="16" rx="4"
+                  fill="#0b1222" stroke="${isExactSel ? "#f8fafc" : col}" stroke-width="${isExactSel ? "1.4" : "0.9"}" />
+            <text x="${lx}" y="${ly + 2.5}" text-anchor="middle" fill="${col}"
+                  font-family="Cascadia Code, Consolas, monospace" font-size="9.5" font-weight="700">${esc(labelText.slice(0, 25))}</text>
           </g>
         ` : ""}
       </g>
     `;
   }).join("");
 
-  // Build SVG nodes
+  // Build Process-to-Resource SVG edges (clickable!)
+  const resEdgesSvg = visibleResEdges.map((e, idx) => {
+    const p1 = pos.get(e.src);
+    const p2 = resPos.get(e.dst_resource);
+    if (!p1 || !p2) return "";
+    const ek = `r:${e.src}:${e.dst_resource}:${e.kind}`;
+    const isExactSel = selEdgeKey === ek;
+    const isHi = isExactSel || (selPid && e.src === selPid) || (selResId && e.dst_resource === selResId);
+    const isDim = hasSel && !isHi;
+    const x1 = p1.x + NODE_W;
+    const y1 = p1.y + NODE_H / 2;
+    const x2 = p2.x;
+    const y2 = p2.y + RES_H / 2;
+    const dx = Math.max(44, (x2 - x1) * 0.44);
+    const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+    const col = edgeColor[e.kind] || "#64748b";
+    const dash = (e.kind === "registry" || e.kind === "driver") ? `stroke-dasharray="4 3"` : "";
+    return `
+      <g class="g-edge-group" data-res-edge-idx="${idx}">
+        <path class="g-edge-hit" d="${d}" />
+        <path class="g-edge ${isDim ? "dimmed" : ""} ${isHi ? "hi" : ""} ${isExactSel ? "selected" : ""}"
+              d="${d}" stroke="${col}" stroke-width="${e.payload_count ? 2 : 1.35}"
+              ${dash} marker-end="url(#arrow-${e.kind})" opacity="${isDim ? 0.1 : 0.72}" />
+      </g>
+    `;
+  }).join("");
+
+  // Build Process SVG nodes
   const nodesSvg = nodes.map((n) => {
     const p = pos.get(n.pid);
     if (!p) return "";
-    const isSel = sel === n.pid;
-    const isDim = sel && !connectedPids.has(n.pid);
+    const isSel = selPid === n.pid;
+    const isDim = hasSel && !connectedPids.has(n.pid);
     const isExcl = state.excludedPids.has(n.pid);
     const stripe = roleStripe[n.role] || "#64748b";
     const title = n.image.length > 22 ? n.image.slice(0, 21) + "…" : n.image;
@@ -1039,6 +1435,7 @@ function renderProcessGraph() {
     const stateTxt = n.exited ? "EXITED" : "ACTIVE";
     const bgFill = isExcl ? "#0c111d" : (n.alert_count > 0 ? "#1e1220" : "#111a2e");
     const borderCol = isSel ? "#38bdf8" : (n.alert_count > 0 ? "#991b1b" : "#253552");
+    const payloadTag = n.payload_count > 0 ? ` · ${n.payload_count} data` : "";
 
     return `
       <g class="g-node ${isSel ? "selected" : ""} ${isDim ? "dimmed" : ""} ${isExcl ? "excluded" : ""}"
@@ -1054,32 +1451,49 @@ function renderProcessGraph() {
         <text x="14" y="52" fill="${stripe}" font-family="Cascadia Code, Consolas, monospace" font-size="9.5" font-weight="700">
           ${esc(roles)}${isExcl ? " · EXCLUDED" : ""}
         </text>
-        <text x="14" y="66" fill="#64748b" font-family="Cascadia Code, Consolas, monospace" font-size="9.5">
-          ${(n.event_count || 0).toLocaleString()} ev · ${stateTxt}
+        <text x="14" y="67" fill="#64748b" font-family="Cascadia Code, Consolas, monospace" font-size="9.5">
+          ${(n.event_count || 0).toLocaleString()} ev${payloadTag} · ${stateTxt}
         </text>
         ${n.alert_count > 0 ? `
-          <rect x="${NODE_W - 56}" y="49" width="46" height="16" rx="4" fill="rgba(239,68,68,0.25)" stroke="#ef4444" stroke-width="0.9" />
-          <text x="${NODE_W - 33}" y="60.5" text-anchor="middle" fill="#fca5a5" font-family="Cascadia Code, Consolas, monospace" font-size="9.5" font-weight="700">${n.alert_count} ALRT</text>
+          <rect x="${NODE_W - 56}" y="50" width="46" height="16" rx="4" fill="rgba(239,68,68,0.25)" stroke="#ef4444" stroke-width="0.9" />
+          <text x="${NODE_W - 33}" y="61.5" text-anchor="middle" fill="#fca5a5" font-family="Cascadia Code, Consolas, monospace" font-size="9.5" font-weight="700">${n.alert_count} ALRT</text>
         ` : ""}
+      </g>
+    `;
+  }).join("");
+
+  // Build Resource SVG nodes
+  const resNodesSvg = visibleResNodes.map((rn) => {
+    const p = resPos.get(rn.id);
+    if (!p) return "";
+    const isSel = selResId === rn.id;
+    const isDim = hasSel && !connectedRes.has(rn.id);
+    const col = edgeColor[rn.kind] || "#64748b";
+    const lbl = rn.label.length > 26 ? rn.label.slice(0, 25) + "…" : rn.label;
+    return `
+      <g class="g-node ${isSel ? "selected" : ""} ${isDim ? "dimmed" : ""}"
+         data-res-id="${esc(rn.id)}" transform="translate(${p.x}, ${p.y})">
+        <rect class="g-node-box" width="${RES_W}" height="${RES_H}" rx="6" fill="#0d1525" stroke="${isSel ? "#38bdf8" : col}" stroke-width="${isSel ? "2" : "1"}" stroke-opacity="0.7" />
+        <rect x="0" y="0" width="4" height="${RES_H}" rx="2" fill="${col}" />
+        <text x="12" y="18" fill="${col}" font-family="Cascadia Code, Consolas, monospace" font-size="9" font-weight="800">${esc(rn.kind.toUpperCase())}${rn.payload_count ? ` · ${rn.payload_count} DATA` : ""}</text>
+        <text x="12" y="34" fill="#e2e8f0" font-family="Cascadia Code, Consolas, monospace" font-size="10.5" font-weight="600">${esc(lbl)}</text>
+        <text x="12" y="46" fill="#64748b" font-family="Cascadia Code, Consolas, monospace" font-size="9">${rn.count} op(s) · ${(rn.pids || []).length} proc</text>
       </g>
     `;
   }).join("");
 
   svg.innerHTML = `
     <defs>
-      <marker id="arrow-child" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-        <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
-      </marker>
-      <marker id="arrow-injected" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-        <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
-      </marker>
-      <marker id="arrow-interacted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-        <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b" />
-      </marker>
+      ${Object.entries(edgeColor).map(([k, col]) => `
+        <marker id="arrow-${k}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="${col}" />
+        </marker>`).join("")}
     </defs>
     <g id="proc-graph-root">
-      ${edgesSvg}
+      ${resEdgesSvg}
+      ${procEdgesSvg}
       ${nodesSvg}
+      ${resNodesSvg}
     </g>
   `;
 
@@ -1088,39 +1502,246 @@ function renderProcessGraph() {
   svg.querySelectorAll(".g-node[data-node-pid]").forEach((el) => {
     el.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      state.selectedGraphPid = Number(el.dataset.nodePid);
+      const pid = Number(el.dataset.nodePid);
+      state.selectedGraphPid = pid;
+      state.graphSelection = { type: "process", pid };
       renderProcessGraph();
       renderGraphInspector();
     });
   });
+
+  svg.querySelectorAll(".g-node[data-res-id]").forEach((el) => {
+    el.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      state.graphSelection = { type: "resource", id: el.dataset.resId };
+      renderProcessGraph();
+      renderGraphInspector();
+    });
+  });
+
+  svg.querySelectorAll(".g-edge-group[data-proc-edge-idx]").forEach((el) => {
+    el.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const edge = visibleEdges[Number(el.dataset.procEdgeIdx)];
+      if (edge) {
+        state.graphSelection = { type: "edge", edge };
+        renderProcessGraph();
+        renderGraphInspector();
+      }
+    });
+  });
+
+  svg.querySelectorAll(".g-edge-group[data-res-edge-idx]").forEach((el) => {
+    el.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const edge = visibleResEdges[Number(el.dataset.resEdgeIdx)];
+      if (edge) {
+        state.graphSelection = { type: "edge", edge };
+        renderProcessGraph();
+        renderGraphInspector();
+      }
+    });
+  });
+}
+
+function renderOpCardsInto(container, rows, emptyMsg = "No operations recorded.") {
+  if (!rows || !rows.length) {
+    container.innerHTML = `<div class="empty-hint">${esc(emptyMsg)}</div>`;
+    return;
+  }
+  container.innerHTML = `<div class="op-list">${rows.map((r, i) => {
+    const dataTag = (r.has_data || r.bytes_len > 0) ? `<span class="tag tag-purple">DATA ${r.bytes_len || 0}B</span>` : "";
+    const dumpTag = r.dump_file ? `<span class="tag tag-red">DUMP</span>` : "";
+    const stTag = r.status_name ? `<span class="tag ${r.status_name.includes("SUCCESS") ? "tag-green" : "tag-amber"}">${esc(r.status_name)}</span>` : "";
+    const sub = r.written_data_text || r.written_preview || r.payload || r.params_json || r.params || "";
+    return `
+      <div class="op-card" data-op-idx="${i}">
+        <div class="op-head">
+          <span class="mono"><strong>#${r.line_no}</strong> ${esc(r.event)}</span>
+          <span>${dataTag}${dumpTag}${stTag}</span>
+        </div>
+        <div class="op-sub">${esc(fmtEventTs(r.timestamp))} · ${esc(String(sub).slice(0, 120))}</div>
+        <div class="op-detail hidden" data-op-detail="${i}"></div>
+      </div>
+    `;
+  }).join("")}</div>`;
+
+  container.querySelectorAll(".op-card[data-op-idx]").forEach((card) => {
+    card.addEventListener("click", (ev) => {
+      if (ev.target.closest(".op-detail")) return;
+      const idx = Number(card.dataset.opIdx);
+      const det = card.querySelector(`[data-op-detail="${idx}"]`);
+      const opening = det.classList.contains("hidden");
+      det.classList.toggle("hidden", !opening);
+      card.classList.toggle("open", opening);
+      if (opening && !det.dataset.rendered) {
+        det.dataset.rendered = "1";
+        renderFullEventInspector(det, rows[idx], { compact: true });
+      }
+    });
+  });
+}
+
+async function loadInspectorOps(container, queryObj) {
+  container.innerHTML = `<div class="empty-hint">Loading op-by-op events &amp; payloads...</div>`;
+  try {
+    const page = await invoke("query_events", {
+      query: {
+        run_dir: state.currentSessionDir,
+        category: queryObj.category || "ALL",
+        pid: queryObj.pid || null,
+        pair_src_pid: queryObj.pair_src_pid || null,
+        pair_dst_pid: queryObj.pair_dst_pid || null,
+        resource_target: queryObj.resource_target || null,
+        event_name: queryObj.event_name || null,
+        excluded_pids: null,
+        search: null,
+        evasion_only: false,
+        remote_only: false,
+        data_only: Boolean(queryObj.data_only),
+        limit: queryObj.limit || 80,
+        offset: 0,
+      },
+    });
+    const note = page.total > page.rows.length
+      ? `<div class="muted mono" style="font-size:10.5px;margin-bottom:5px">Showing first ${page.rows.length} of ${page.total.toLocaleString()} op(s) (${page.source}). Click any op for full payload.</div>`
+      : `<div class="muted mono" style="font-size:10.5px;margin-bottom:5px">${page.total.toLocaleString()} op(s) (${page.source}). Click any op to expand full params, returns &amp; payload.</div>`;
+    const listWrap = document.createElement("div");
+    container.innerHTML = note;
+    container.appendChild(listWrap);
+    renderOpCardsInto(listWrap, page.rows, "No matching operations found.");
+  } catch (e) {
+    container.innerHTML = `<div class="empty-hint">${esc(e)}</div>`;
+  }
 }
 
 function renderGraphInspector() {
   const box = $("graph-inspector");
   const g = getGraphData();
-  const node = g.nodes.find((n) => n.pid === state.selectedGraphPid);
+  const sel = state.graphSelection || (state.selectedGraphPid ? { type: "process", pid: state.selectedGraphPid } : null);
+  if (!sel) {
+    box.innerHTML = `<div class="empty-hint">Click any process node, resource node, or edge to inspect its op-by-op event sequence, payloads, and relationships.</div>`;
+    return;
+  }
+
+  // --- CASE 1: EDGE SELECTED (Process→Process or Process→Resource) ---
+  if (sel.type === "edge" && sel.edge) {
+    const e = sel.edge;
+    const isRes = Boolean(e.dst_resource);
+    const rn = isRes ? (g.resource_nodes || []).find((r) => r.id === e.dst_resource) : null;
+    const dstLabel = isRes ? (rn ? rn.full : e.dst_resource) : `${getProcNameByPid(e.dst)} (PID ${e.dst})`;
+    box.innerHTML = `
+      <div>
+        <div class="gi-title">${esc(getProcNameByPid(e.src))} (${e.src}) → ${esc(isRes ? (rn ? rn.label : e.dst_resource) : getProcNameByPid(e.dst))}</div>
+        <div style="margin-top:5px">
+          ${roleBadgeHtml(e.kind)}
+          <span class="tag tag-slate">${(e.count || 0).toLocaleString()} op(s)</span>
+          ${e.payload_count ? `<span class="tag tag-purple">${e.payload_count} w/ data</span>` : ""}
+          ${e.spoofed ? `<span class="tag tag-red">PPID SPOOFED</span>` : ""}
+        </div>
+      </div>
+      <div class="gi-actions">
+        <button class="btn btn-xs btn-primary" id="gi-edge-open-tl">Open All in Events Tab</button>
+        <button class="btn btn-xs" id="gi-edge-focus-src">Focus ${esc(getProcNameByPid(e.src))}</button>
+        ${!isRes ? `<button class="btn btn-xs" id="gi-edge-focus-dst">Focus ${esc(getProcNameByPid(e.dst))}</button>` : ""}
+      </div>
+      <div class="gi-section">
+        <div class="gi-kv">
+          <span class="gi-k">Target</span><span class="gi-v">${esc(dstLabel)}</span>
+          <span class="gi-k">APIs</span><span class="gi-v">${esc((e.apis || []).join(", "))}</span>
+          ${e.first_ts ? `<span class="gi-k">Window</span><span class="gi-v">${esc(fmtEventTs(e.first_ts))} → ${esc(fmtEventTs(e.last_ts || e.first_ts))}</span>` : ""}
+        </div>
+      </div>
+      <div class="gi-section">
+        <div class="gi-sec-title">Op-by-Op Event Sequence</div>
+        <div id="gi-edge-ops"></div>
+      </div>
+    `;
+    $("gi-edge-open-tl").addEventListener("click", () => jumpToTimelineEdge(e));
+    $("gi-edge-focus-src").addEventListener("click", () => {
+      state.selectedGraphPid = e.src;
+      state.graphSelection = { type: "process", pid: e.src };
+      renderProcessGraph();
+      renderGraphInspector();
+    });
+    const dstBtn = $("gi-edge-focus-dst");
+    if (dstBtn) dstBtn.addEventListener("click", () => {
+      state.selectedGraphPid = e.dst;
+      state.graphSelection = { type: "process", pid: e.dst };
+      renderProcessGraph();
+      renderGraphInspector();
+    });
+
+    if (isRes) {
+      loadInspectorOps($("gi-edge-ops"), { pid: e.src, resource_target: rn ? rn.full : e.dst_resource, limit: 80 });
+    } else {
+      loadInspectorOps($("gi-edge-ops"), { pair_src_pid: e.src, pair_dst_pid: e.dst, limit: 80 });
+    }
+    return;
+  }
+
+  // --- CASE 2: RESOURCE NODE SELECTED (File / Registry / Network / Driver) ---
+  if (sel.type === "resource") {
+    const rn = (g.resource_nodes || []).find((r) => r.id === sel.id);
+    if (!rn) {
+      box.innerHTML = `<div class="empty-hint">Resource not found.</div>`;
+      return;
+    }
+    box.innerHTML = `
+      <div>
+        <div class="gi-title">${esc(rn.label)}</div>
+        <div style="margin-top:5px">
+          ${roleBadgeHtml(rn.kind)}
+          <span class="tag tag-slate">${(rn.count || 0).toLocaleString()} op(s)</span>
+          ${rn.payload_count ? `<span class="tag tag-purple">${rn.payload_count} w/ data</span>` : ""}
+        </div>
+      </div>
+      <div class="gi-actions">
+        <button class="btn btn-xs btn-primary" id="gi-res-open-tl">Open All in Events Tab</button>
+      </div>
+      <div class="gi-section">
+        <div class="gi-kv">
+          <span class="gi-k">Full Target</span><span class="gi-v">${esc(rn.full)}</span>
+          <span class="gi-k">Processes</span><span class="gi-v">${(rn.pids || []).map((p) => `${getProcNameByPid(p)}(${p})`).join(", ")}</span>
+        </div>
+      </div>
+      <div class="gi-section">
+        <div class="gi-sec-title">Op-by-Op Activity on Resource</div>
+        <div id="gi-res-ops"></div>
+      </div>
+    `;
+    $("gi-res-open-tl").addEventListener("click", () => jumpToTimelineResource(rn));
+    loadInspectorOps($("gi-res-ops"), { resource_target: rn.full, limit: 80 });
+    return;
+  }
+
+  // --- CASE 3: PROCESS NODE SELECTED ---
+  const node = (g.nodes || []).find((n) => n.pid === sel.pid);
   if (!node) {
-    box.innerHTML = `<div class="empty-hint">Click any process node to inspect its identity, relationships (children, injections, interactions), filter the timeline, or exclude it from analysis.</div>`;
+    box.innerHTML = `<div class="empty-hint">Click any process node, resource node, or edge to inspect op-by-op events &amp; payloads.</div>`;
     return;
   }
 
   const isExcl = state.excludedPids.has(node.pid);
-  const children = g.edges.filter((e) => e.kind === "child" && e.src === node.pid);
-  const injectedOut = g.edges.filter((e) => e.kind === "injected" && e.src === node.pid);
-  const injectedIn = g.edges.filter((e) => e.kind === "injected" && e.dst === node.pid);
-  const interactedOut = g.edges.filter((e) => e.kind === "interacted" && e.src === node.pid);
-  const interactedIn = g.edges.filter((e) => e.kind === "interacted" && e.dst === node.pid);
+  const children = (g.edges || []).filter((e) => e.kind === "child" && e.src === node.pid);
+  const injectedOut = (g.edges || []).filter((e) => e.kind === "injected" && e.src === node.pid);
+  const injectedIn = (g.edges || []).filter((e) => e.kind === "injected" && e.dst === node.pid);
+  const interactedOut = (g.edges || []).filter((e) => e.kind === "interacted" && e.src === node.pid);
+  const interactedIn = (g.edges || []).filter((e) => e.kind === "interacted" && e.dst === node.pid);
+  const resOut = (g.resource_edges || []).filter((e) => e.src === node.pid).slice(0, 12);
+  const resNodeMap = new Map((g.resource_nodes || []).map((r) => [r.id, r]));
 
   const renderRelList = (edges, targetField, badgeCls) =>
-    edges.map((e) => {
+    edges.map((e, i) => {
       const otherPid = e[targetField];
       const apis = (e.apis || []).map(shortApi).join(", ");
-      return `<div class="gi-rel-item" data-focus-pid="${otherPid}">
+      return `<div class="gi-rel-item" data-rel-edge-src="${e.src}" data-rel-edge-dst="${e.dst}" data-rel-edge-kind="${esc(e.kind)}" data-focus-pid="${otherPid}">
         <strong>${esc(getProcNameByPid(otherPid))}</strong> <span class="mono muted">(PID ${otherPid})</span>
-        ${apis ? `<div class="mono" style="margin-top:2px"><span class="tag ${badgeCls}">${esc(apis)}</span> <span class="muted">×${e.count}</span></div>` : ""}
+        ${apis ? `<div class="mono" style="margin-top:2px"><span class="tag ${badgeCls}">${esc(apis)}</span> <span class="muted">×${e.count}${e.payload_count ? ` · ${e.payload_count} data` : ""}</span></div>` : ""}
       </div>`;
     }).join("");
 
+  const catEntries = Object.entries(node.category_counts || {}).sort((a, b) => b[1] - a[1]);
   const sigCls = node.signed_status === "VALID" ? "tag-green" : node.signed_status === "UNSIGNED" ? "tag-amber" : "tag-slate";
 
   box.innerHTML = `
@@ -1129,36 +1750,72 @@ function renderGraphInspector() {
       <div style="margin-top:5px">
         ${(node.roles || [node.role]).map(roleBadgeHtml).join("")}
         <span class="tag ${node.exited ? "tag-slate" : "tag-green"}">${node.exited ? "EXITED" : "ACTIVE"}</span>
+        ${node.payload_count ? `<span class="tag tag-purple">${node.payload_count} DATA</span>` : ""}
         ${node.ppid_spoofed ? `<span class="tag tag-red">PPID SPOOFED</span>` : ""}
         ${isExcl ? `<span class="tag tag-amber">EXCLUDED</span>` : ""}
       </div>
     </div>
 
     <div class="gi-actions">
-      <button class="btn btn-xs btn-primary" id="gi-btn-tl">Filter Timeline</button>
+      <button class="btn btn-xs btn-primary" id="gi-btn-tl">All Events</button>
       <button class="btn btn-xs ${isExcl ? "btn-success" : "btn-danger"}" id="gi-btn-excl">
         ${isExcl ? "Restore to Data" : "Exclude Process"}
       </button>
       ${children.length ? `<button class="btn btn-xs" id="gi-btn-excl-tree">${isExcl ? "Restore Subtree" : "Exclude + Children"}</button>` : ""}
     </div>
 
-    <div class="gi-section">
-      <div class="gi-sec-title">Identity</div>
-      <div class="gi-kv">
-        <span class="gi-k">PID / PPID</span><span class="gi-v">${node.pid} / ${node.ppid || 0}</span>
-        <span class="gi-k">Events</span><span class="gi-v">${(node.event_count || 0).toLocaleString()} (${node.alert_count || 0} alerts)</span>
-        <span class="gi-k">Signature</span><span class="gi-v"><span class="tag ${sigCls}">${esc(node.signed_status || "UNKNOWN")}</span> ${esc(node.signer || "")}</span>
-        <span class="gi-k">Integrity</span><span class="gi-v">${esc(node.integrity || "Unknown")}${node.is_wow64 ? " (WoW64)" : ""}</span>
-        ${node.sha256 ? `<span class="gi-k">SHA-256</span><span class="gi-v" title="${esc(node.sha256)}">${esc(node.sha256.slice(0, 24))}…</span>` : ""}
-        ${node.cmdline || node.full_path ? `<span class="gi-k">Command</span><span class="gi-v">${esc(node.cmdline || node.full_path)}</span>` : ""}
-      </div>
+    <div class="gi-tabs">
+      <button class="gi-tab ${state.graphInspTab === "overview" ? "active" : ""}" id="gi-tab-overview">Overview &amp; Links</button>
+      <button class="gi-tab ${state.graphInspTab === "ops" ? "active" : ""}" id="gi-tab-ops">Op-by-Op (${(node.event_count || 0).toLocaleString()})</button>
     </div>
 
-    ${children.length ? `<div class="gi-section"><div class="gi-sec-title">Spawned Children (${children.length})</div>${renderRelList(children, "dst", "tag-cyan")}</div>` : ""}
-    ${injectedOut.length ? `<div class="gi-section"><div class="gi-sec-title">Injected Into (${injectedOut.length})</div>${renderRelList(injectedOut, "dst", "tag-red")}</div>` : ""}
-    ${injectedIn.length ? `<div class="gi-section"><div class="gi-sec-title">Injected By (${injectedIn.length})</div>${renderRelList(injectedIn, "src", "tag-red")}</div>` : ""}
-    ${interactedOut.length ? `<div class="gi-section"><div class="gi-sec-title">Interacted With (${interactedOut.length})</div>${renderRelList(interactedOut, "dst", "tag-amber")}</div>` : ""}
-    ${interactedIn.length ? `<div class="gi-section"><div class="gi-sec-title">Interacted By (${interactedIn.length})</div>${renderRelList(interactedIn, "src", "tag-amber")}</div>` : ""}
+    ${state.graphInspTab === "overview" ? `
+      <div class="gi-section" style="border-top:none;padding-top:2px">
+        <div class="gi-sec-title">Identity</div>
+        <div class="gi-kv">
+          <span class="gi-k">PID / PPID</span><span class="gi-v">${node.pid} / ${node.ppid || 0}</span>
+          <span class="gi-k">Events</span><span class="gi-v">${(node.event_count || 0).toLocaleString()} (${node.payload_count || 0} w/ data · ${node.alert_count || 0} alerts)</span>
+          <span class="gi-k">Signature</span><span class="gi-v"><span class="tag ${sigCls}">${esc(node.signed_status || "UNKNOWN")}</span> ${esc(node.signer || "")}</span>
+          <span class="gi-k">Integrity</span><span class="gi-v">${esc(node.integrity || "Unknown")}${node.is_wow64 ? " (WoW64)" : ""}</span>
+          ${node.sha256 ? `<span class="gi-k">SHA-256</span><span class="gi-v" title="${esc(node.sha256)}">${esc(node.sha256.slice(0, 24))}…</span>` : ""}
+          ${node.cmdline || node.full_path ? `<span class="gi-k">Command</span><span class="gi-v">${esc(node.cmdline || node.full_path)}</span>` : ""}
+        </div>
+      </div>
+
+      ${catEntries.length ? `
+        <div class="gi-section">
+          <div class="gi-sec-title">Recorded Event Breakdown (click to filter)</div>
+          <div class="cat-chips-row">
+            ${catEntries.map(([c, n]) => `<button class="cat-chip-btn" data-jump-cat="${esc(c)}">${esc(c)}: ${Number(n).toLocaleString()}</button>`).join("")}
+          </div>
+        </div>` : ""}
+
+      ${children.length ? `<div class="gi-section"><div class="gi-sec-title">Spawned Children (${children.length})</div>${renderRelList(children, "dst", "tag-cyan")}</div>` : ""}
+      ${injectedOut.length ? `<div class="gi-section"><div class="gi-sec-title">Injected Into (${injectedOut.length})</div>${renderRelList(injectedOut, "dst", "tag-red")}</div>` : ""}
+      ${injectedIn.length ? `<div class="gi-section"><div class="gi-sec-title">Injected By (${injectedIn.length})</div>${renderRelList(injectedIn, "src", "tag-red")}</div>` : ""}
+      ${interactedOut.length ? `<div class="gi-section"><div class="gi-sec-title">Interacted With (${interactedOut.length})</div>${renderRelList(interactedOut, "dst", "tag-amber")}</div>` : ""}
+      ${interactedIn.length ? `<div class="gi-section"><div class="gi-sec-title">Interacted By (${interactedIn.length})</div>${renderRelList(interactedIn, "src", "tag-amber")}</div>` : ""}
+      ${resOut.length ? `
+        <div class="gi-section">
+          <div class="gi-sec-title">Top Resources Touched (${resOut.length})</div>
+          ${resOut.map((re, idx) => {
+            const rn = resNodeMap.get(re.dst_resource);
+            return `<div class="gi-rel-item" data-res-edge-local="${idx}">
+              ${roleBadgeHtml(re.kind)} <strong class="mono">${esc(rn ? rn.label : re.dst_resource)}</strong>
+              <div class="mono muted" style="margin-top:2px">${esc((re.apis || []).slice(0, 3).join(", "))} ×${re.count}${re.payload_count ? ` · ${re.payload_count} data` : ""}</div>
+            </div>`;
+          }).join("")}
+        </div>` : ""}
+    ` : `
+      <div class="form-row compact" style="flex-wrap:wrap">
+        <select id="gi-ops-cat" class="select-sm">
+          <option value="ALL">All Categories</option>
+          ${catEntries.map(([c]) => `<option value="${esc(c)}" ${state.graphInspCat === c ? "selected" : ""}>${esc(c)}</option>`).join("")}
+        </select>
+        <label class="chk-inline" style="font-size:11px"><input type="checkbox" id="gi-ops-data" ${state.graphInspDataOnly ? "checked" : ""} /> Data Only</label>
+      </div>
+      <div id="gi-proc-ops"></div>
+    `}
   `;
 
   $("gi-btn-tl").addEventListener("click", () => jumpToTimelinePid(node.pid));
@@ -1166,13 +1823,63 @@ function renderGraphInspector() {
   const subBtn = $("gi-btn-excl-tree");
   if (subBtn) subBtn.addEventListener("click", () => toggleExcludePid(node.pid, true));
 
-  box.querySelectorAll(".gi-rel-item[data-focus-pid]").forEach((el) => {
-    el.addEventListener("click", () => {
-      state.selectedGraphPid = Number(el.dataset.focusPid);
-      renderProcessGraph();
-      renderGraphInspector();
-    });
+  $("gi-tab-overview").addEventListener("click", () => {
+    state.graphInspTab = "overview";
+    renderGraphInspector();
   });
+  $("gi-tab-ops").addEventListener("click", () => {
+    state.graphInspTab = "ops";
+    renderGraphInspector();
+  });
+
+  if (state.graphInspTab === "overview") {
+    box.querySelectorAll(".cat-chip-btn[data-jump-cat]").forEach((btn) => {
+      btn.addEventListener("click", () => jumpToTimelinePid(node.pid, btn.dataset.jumpCat));
+    });
+    box.querySelectorAll(".gi-rel-item[data-rel-edge-kind]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const s = Number(el.dataset.relEdgeSrc);
+        const d = Number(el.dataset.relEdgeDst);
+        const k = el.dataset.relEdgeKind;
+        const edge = (g.edges || []).find((x) => x.src === s && x.dst === d && x.kind === k);
+        if (edge) {
+          state.graphSelection = { type: "edge", edge };
+        } else {
+          const fp = Number(el.dataset.focusPid);
+          state.selectedGraphPid = fp;
+          state.graphSelection = { type: "process", pid: fp };
+        }
+        renderProcessGraph();
+        renderGraphInspector();
+      });
+    });
+    box.querySelectorAll(".gi-rel-item[data-res-edge-local]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const edge = resOut[Number(el.dataset.resEdgeLocal)];
+        if (edge) {
+          state.graphSelection = { type: "edge", edge };
+          renderProcessGraph();
+          renderGraphInspector();
+        }
+      });
+    });
+  } else {
+    const refreshProcOps = () => loadInspectorOps($("gi-proc-ops"), {
+      pid: node.pid,
+      category: state.graphInspCat,
+      data_only: state.graphInspDataOnly,
+      limit: 80,
+    });
+    $("gi-ops-cat").addEventListener("change", (ev) => {
+      state.graphInspCat = ev.target.value;
+      refreshProcOps();
+    });
+    $("gi-ops-data").addEventListener("change", (ev) => {
+      state.graphInspDataOnly = ev.target.checked;
+      refreshProcOps();
+    });
+    refreshProcOps();
+  }
 }
 
 function renderProcessesTab() {
@@ -1220,7 +1927,9 @@ function renderProcessesTab() {
 
   body.querySelectorAll("tr[data-proc-pid]").forEach((tr) => {
     tr.addEventListener("click", () => {
-      state.selectedGraphPid = Number(tr.dataset.procPid);
+      const pid = Number(tr.dataset.procPid);
+      state.selectedGraphPid = pid;
+      state.graphSelection = { type: "process", pid };
       renderProcessGraph();
       renderGraphInspector();
       renderProcessesTab();
@@ -1241,21 +1950,27 @@ function renderProcessesTab() {
 }
 
 // ---------------------------------------------------------------------------
-// Timeline (SQLite Paginated with Excluded PIDs)
+// Events & Payloads (Lossless SQLite v2 / Direct JSONL Paginated)
 // ---------------------------------------------------------------------------
 async function loadTimelinePage() {
   if (!state.currentSessionDir) return;
   try {
+    updateTimelineContextBar();
     const excludedArr = Array.from(state.excludedPids);
     const page = await invoke("query_events", {
       query: {
         run_dir: state.currentSessionDir,
         category: $("tl-cat").value,
         pid: $("tl-pid").value ? Number($("tl-pid").value) : null,
+        pair_src_pid: state.tlPairSrcPid,
+        pair_dst_pid: state.tlPairDstPid,
+        resource_target: state.tlResourceTarget,
+        event_name: null,
         excluded_pids: excludedArr.length ? excludedArr : null,
         search: $("tl-search").value.trim() || null,
         evasion_only: $("tl-evasion").checked,
         remote_only: $("tl-remote").checked,
+        data_only: $("tl-data-only").checked,
         limit: state.tlLimit,
         offset: state.tlOffset,
       },
@@ -1264,7 +1979,8 @@ async function loadTimelinePage() {
     state.tlRows = page.rows;
     const curPage = Math.floor(state.tlOffset / state.tlLimit) + 1;
     const maxPage = Math.max(1, Math.ceil(page.total / state.tlLimit));
-    $("tl-status").textContent = `${page.total.toLocaleString()} matching events${excludedArr.length ? ` (${excludedArr.length} PIDs excluded)` : ""}`;
+    const srcTag = page.source ? ` · src: ${page.source}` : "";
+    $("tl-status").textContent = `${page.total.toLocaleString()} matching events${excludedArr.length ? ` (${excludedArr.length} PIDs excluded)` : ""}${srcTag}`;
     $("tl-page").textContent = `Page ${curPage} / ${maxPage}`;
     $("tl-prev").disabled = state.tlOffset <= 0;
     $("tl-next").disabled = state.tlOffset + state.tlLimit >= page.total;
@@ -1277,39 +1993,34 @@ async function loadTimelinePage() {
           if (r.indirect_syscall) flags.push('<span class="tag tag-red">INDIRECT</span>');
           if (r.unbacked_caller) flags.push('<span class="tag tag-amber">UNBACKED</span>');
           if (r.ppid_spoofed) flags.push('<span class="tag tag-red">PPID_SPOOF</span>');
-          if (r.driver_origin) flags.push('<span class="tag tag-cyan">DRV</span>');
+          if (r.driver_origin) flags.push('<span class="tag tag-orange">DRV</span>');
           if (r.scope === "remote") flags.push('<span class="tag tag-amber">REMOTE</span>');
+          if (r.has_data || r.bytes_len > 0) flags.push(`<span class="tag tag-purple">DATA ${r.bytes_len || 0}B</span>`);
+          if (r.dump_file) flags.push('<span class="tag tag-red">DUMP</span>');
+          if (r.call_stack_json) flags.push('<span class="tag tag-cyan">STACK</span>');
+          const summaryTxt = r.written_data_text
+            ? `${r.payload ? r.payload + " | " : ""}${r.written_data_text}`
+            : (r.payload || r.host || r.params_json || "");
           return `<tr data-idx="${idx}">
             <td class="mono muted">${r.line_no}</td>
-            <td class="mono">${r.pid}</td>
+            <td class="mono">${r.pid}${r.tid ? `<span class="muted">/${r.tid}</span>` : ""}</td>
             <td>${esc(r.image)}</td>
             <td class="mono muted">${esc(r.category)}</td>
             <td class="mono"><strong>${esc(r.event)}</strong></td>
             <td class="mono">${r.target_pid ? `${esc(r.target_image)}(${r.target_pid})` : ""}</td>
             <td>${flags.join("")}</td>
-            <td class="mono muted">${esc((r.payload || r.params_json || "").slice(0, 110))}</td>
-            <td class="mono muted">${esc(r.status_name || "")}</td>
+            <td class="mono muted" title="${esc(summaryTxt)}">${esc(summaryTxt.slice(0, 120))}</td>
+            <td class="mono muted">${esc(r.status_name || r.status || "")}</td>
           </tr>`;
         }).join("")
-      : `<tr><td colspan="9" class="empty-hint">No events match filter (or session.db not built).</td></tr>`;
+      : `<tr><td colspan="9" class="empty-hint">No events match filter.</td></tr>`;
 
     body.querySelectorAll("tr[data-idx]").forEach((tr) => {
       tr.addEventListener("click", () => {
         body.querySelectorAll("tr").forEach((x) => x.classList.remove("selected"));
         tr.classList.add("selected");
         const row = state.tlRows[Number(tr.dataset.idx)];
-        let parsedParams = row.params_json;
-        try { parsedParams = JSON.parse(row.params_json); } catch (_) {}
-        const insp = $("tl-inspector");
-        insp.innerHTML = `
-          <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap">
-            <button class="btn btn-xs" id="tl-insp-graph">Show PID ${row.pid} in Graph</button>
-            <button class="btn btn-xs btn-danger" id="tl-insp-excl">Exclude PID ${row.pid}</button>
-          </div>
-          <div>${esc(JSON.stringify({ ...row, params: parsedParams }, null, 2))}</div>
-        `;
-        $("tl-insp-graph").addEventListener("click", () => jumpToGraphPid(row.pid));
-        $("tl-insp-excl").addEventListener("click", () => toggleExcludePid(row.pid, false));
+        renderFullEventInspector($("tl-inspector"), row, { compact: false });
       });
     });
   } catch (e) {
@@ -1499,7 +2210,7 @@ function initGraphInteractions() {
   let startX = 0, startY = 0, origX = 0, origY = 0;
 
   vp.addEventListener("mousedown", (e) => {
-    if (e.target.closest(".g-node")) return;
+    if (e.target.closest(".g-node") || e.target.closest(".g-edge-group")) return;
     dragging = true;
     vp.classList.add("dragging");
     startX = e.clientX;
@@ -1542,8 +2253,9 @@ function initGraphInteractions() {
   });
   $("gr-fit").addEventListener("click", fitGraphToView);
 
-  ["gr-show-child", "gr-show-injected", "gr-show-interacted", "gr-hide-excluded"].forEach((id) => {
-    $(id).addEventListener("change", renderProcessGraph);
+  ["gr-show-child", "gr-show-injected", "gr-show-interacted", "gr-show-file", "gr-show-registry", "gr-show-network", "gr-show-driver", "gr-hide-excluded"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("change", () => { renderProcessGraph(); fitGraphToView(); });
   });
 }
 
@@ -1632,14 +2344,22 @@ async function init() {
 
   $("tl-apply").addEventListener("click", () => { state.tlOffset = 0; loadTimelinePage(); });
   $("tl-reset").addEventListener("click", () => {
+    clearTimelineScope();
     $("tl-cat").value = "ALL";
     $("tl-pid").value = "";
     $("tl-search").value = "";
+    $("tl-data-only").checked = false;
     $("tl-evasion").checked = false;
     $("tl-remote").checked = false;
     state.tlOffset = 0;
     loadTimelinePage();
   });
+  $("tl-context-clear").addEventListener("click", () => {
+    clearTimelineScope();
+    state.tlOffset = 0;
+    loadTimelinePage();
+  });
+  $("tl-data-only").addEventListener("change", () => { state.tlOffset = 0; loadTimelinePage(); });
   $("tl-search").addEventListener("keydown", (e) => { if (e.key === "Enter") { state.tlOffset = 0; loadTimelinePage(); } });
   $("tl-prev").addEventListener("click", () => { state.tlOffset = Math.max(0, state.tlOffset - state.tlLimit); loadTimelinePage(); });
   $("tl-next").addEventListener("click", () => { state.tlOffset += state.tlLimit; loadTimelinePage(); });

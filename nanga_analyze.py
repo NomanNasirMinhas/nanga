@@ -174,6 +174,64 @@ def decode_reg_value(reg_type, written_hex: str) -> str:
         return f"0x{val:016X} ({val})"
     return "hex:" + written_hex[:80] + ("..." if len(written_hex) > 80 else "")
 
+def decode_payload_hex(hex_str: str, reg_type=None) -> str:
+    """Decode hex-encoded written_data / agent data into a readable text preview."""
+    if not hex_str:
+        return ""
+    if reg_type is not None:
+        return decode_reg_value(reg_type, hex_str)
+    try:
+        raw = bytes.fromhex(hex_str)
+    except ValueError:
+        return hex_str[:512]
+    if not raw:
+        return ""
+    if len(raw) >= 2 and raw[:2] == b"MZ":
+        return f"[PE/MZ Executable, {len(raw)} B]"
+    # Detect UTF-16LE text (alternating ASCII + NUL)
+    if len(raw) >= 4 and len(raw) % 2 == 0:
+        nul_odd = sum(1 for i in range(1, min(len(raw), 128), 2) if raw[i] == 0)
+        asc_even = sum(1 for i in range(0, min(len(raw), 128), 2) if 32 <= raw[i] < 127 or raw[i] in (9, 10, 13))
+        pairs = min(len(raw), 128) // 2
+        if pairs >= 2 and nul_odd >= pairs * 0.7 and asc_even >= pairs * 0.6:
+            txt = raw.decode("utf-16le", errors="replace").rstrip("\x00").replace("\x00", " ")
+            if txt.strip():
+                return txt[:1024]
+    # Printable UTF-8 / ASCII
+    sample = raw[:1024]
+    printable = sum(1 for b in sample if 32 <= b < 127 or b in (9, 10, 13))
+    if sample and printable / len(sample) >= 0.75:
+        return sample.decode("utf-8", errors="replace")
+    # Fallback: show any embedded printable strings or hex preview
+    strs = extract_interesting_strings(raw, limit=4)
+    if strs:
+        return f"[Binary {len(raw)} B] " + " | ".join(strs)[:512]
+    return f"[Binary {len(raw)} B] hex:{hex_str[:96]}" + ("..." if len(hex_str) > 96 else "")
+
+
+INJECTION_EVENTS = {
+    "NtWriteVirtualMemory", "NtCreateThreadEx", "NtQueueApcThread",
+    "NtSetContextThread", "NtMapViewOfSection", "NtAllocateVirtualMemory",
+    "NtProtectVirtualMemory", "NtUnmapViewOfSection",
+}
+
+SPAWN_EVENTS = {
+    "ProcessCreate", "NtCreateUserProcess", "NtCreateProcessEx",
+}
+
+
+def short_resource_label(kind: str, full: str) -> str:
+    if not full:
+        return kind
+    if kind == "file":
+        parts = full.replace("/", "\\").rstrip("\\").split("\\")
+        return "\\".join(parts[-2:]) if len(parts) >= 2 else parts[-1]
+    if kind == "registry":
+        parts = full.rstrip("\\").split("\\")
+        return "\\".join(parts[-3:]) if len(parts) >= 3 else full
+    return full
+
+
 def safe_int(v, default=0) -> int:
     if v is None:
         return default
@@ -253,13 +311,28 @@ class NangaAnalyzer:
 
         # Event stats & timeline sample
         self.total_events = 0
+        self.payload_event_count = 0
         self.cat_counts   = collections.Counter()
         self.event_counts = collections.Counter()
         self.pid_event_counts = collections.Counter()
+        self.pid_cat_counts   = collections.defaultdict(collections.Counter)
+        self.pid_payload_counts = collections.Counter()
+        self.pid_first_ts = {}
+        self.pid_last_ts  = {}
+        self.exited_pids  = set()
         self.timeline_highlights = []
+        self.html_events  = []  # Full op-by-op event sample for report.html
 
-        # SQLite batches
-        self.db_events = []
+        # Op-by-op graph accumulators built from ALL JSONL events
+        self.spawn_edges = {}      # (src_pid, dst_pid) -> {apis, count, first_ts, last_ts, payload_count, ops}
+        self.proc_edges  = {}      # (src_pid, dst_pid, kind) -> {apis, count, first_ts, last_ts, payload_count, ops}
+        self.resource_nodes = {}   # res_id -> {id, kind, label, full, count, payload_count, pids}
+        self.resource_edges = {}   # (pid, res_id, kind) -> {apis, count, first_ts, last_ts, payload_count, ops}
+
+        # SQLite streaming handle (avoids high RAM on 500k+ line EDR captures)
+        self._db_conn = None
+        self._db_cur  = None
+        self._db_batch = []
 
     @staticmethod
     def _find_all_jsonls(run_dir: str) -> list:
@@ -349,6 +422,195 @@ class NangaAnalyzer:
             if magic == "PE/MZ Executable" or ent >= 7.2:
                 self._add_mitre("T1027", pid, f"Dumped {kind} ({fn}): {magic}, entropy={ent}")
 
+    def _init_sqlite_events(self, db_path: str):
+        if os.path.exists(db_path):
+            os.remove(db_path)
+        self._db_conn = sqlite3.connect(db_path)
+        self._db_cur = self._db_conn.cursor()
+        self._db_cur.executescript("""
+            PRAGMA journal_mode = OFF;
+            PRAGMA synchronous = OFF;
+            CREATE TABLE events (
+                line_no INTEGER PRIMARY KEY,
+                timestamp INTEGER,
+                pid INTEGER,
+                ppid INTEGER,
+                tid INTEGER,
+                target_pid INTEGER,
+                image TEXT,
+                parent_image TEXT,
+                target_image TEXT,
+                category TEXT,
+                event TEXT,
+                ssn INTEGER,
+                scope TEXT,
+                direct INTEGER,
+                direct_syscall INTEGER,
+                indirect_syscall INTEGER,
+                unbacked_caller INTEGER,
+                driver_origin INTEGER,
+                ppid_spoofed INTEGER,
+                real_creator_pid INTEGER,
+                wow64 INTEGER,
+                user_rip TEXT,
+                payload TEXT,
+                params_json TEXT,
+                returns_json TEXT,
+                status TEXT,
+                status_name TEXT,
+                written_data TEXT,
+                written_data_text TEXT,
+                agent_data TEXT,
+                stream_id TEXT,
+                host TEXT,
+                bytes_len INTEGER,
+                dump_file TEXT,
+                call_stack_json TEXT,
+                has_payload INTEGER,
+                raw_json TEXT
+            );
+            CREATE TABLE processes (
+                pid INTEGER PRIMARY KEY,
+                ppid INTEGER,
+                real_creator_pid INTEGER,
+                ppid_spoofed INTEGER,
+                is_wow64 INTEGER,
+                image TEXT,
+                full_path TEXT,
+                cmdline TEXT,
+                sha256 TEXT,
+                signed_status TEXT,
+                signer TEXT,
+                integrity TEXT,
+                privileges TEXT,
+                event_count INTEGER
+            );
+            CREATE TABLE alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp INTEGER,
+                severity TEXT,
+                rule TEXT,
+                mitre_id TEXT,
+                pid INTEGER,
+                target_pid INTEGER,
+                image TEXT,
+                detail TEXT
+            );
+            CREATE TABLE iocs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type TEXT,
+                value TEXT,
+                defanged TEXT,
+                context TEXT
+            );
+            CREATE TABLE http_streams (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pid INTEGER,
+                image TEXT,
+                stream_id TEXT,
+                family TEXT,
+                direction TEXT,
+                host TEXT,
+                method TEXT,
+                url TEXT,
+                user_agent TEXT,
+                status TEXT,
+                total_bytes INTEGER,
+                preview TEXT
+            );
+            CREATE TABLE dumped_artifacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filename TEXT,
+                kind TEXT,
+                pid INTEGER,
+                size INTEGER,
+                sha256 TEXT,
+                entropy REAL,
+                magic TEXT
+            );
+            CREATE TABLE graph_nodes (
+                node_id TEXT PRIMARY KEY,
+                node_type TEXT,
+                pid INTEGER,
+                label TEXT,
+                full_name TEXT,
+                role TEXT,
+                event_count INTEGER,
+                payload_count INTEGER,
+                exited INTEGER,
+                meta_json TEXT
+            );
+            CREATE TABLE graph_edges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                src_id TEXT,
+                dst_id TEXT,
+                kind TEXT,
+                apis_json TEXT,
+                count INTEGER,
+                payload_count INTEGER,
+                first_ts INTEGER,
+                last_ts INTEGER,
+                ops_json TEXT
+            );
+        """)
+
+    def _flush_event_batch(self):
+        if not self._db_batch or self._db_cur is None:
+            return
+        self._db_cur.executemany(
+            "INSERT INTO events VALUES (" + ",".join(["?"] * 37) + ")",
+            self._db_batch,
+        )
+        self._db_batch.clear()
+
+    def _record_edge_op(self, store: dict, key, ts: int, ev: str, op_rec: dict, has_data: bool):
+        edge = store.get(key)
+        if edge is None:
+            edge = {
+                "apis": set(),
+                "count": 0,
+                "payload_count": 0,
+                "first_ts": ts,
+                "last_ts": ts,
+                "ops": [],
+            }
+            store[key] = edge
+        edge["apis"].add(ev)
+        edge["count"] += 1
+        if has_data:
+            edge["payload_count"] += 1
+        if ts and (edge["first_ts"] == 0 or ts < edge["first_ts"]):
+            edge["first_ts"] = ts
+        if ts > edge["last_ts"]:
+            edge["last_ts"] = ts
+        if len(edge["ops"]) < 60:
+            edge["ops"].append(op_rec)
+
+    def _record_resource(self, pid: int, res_kind: str, full_target: str, ts: int, ev: str, op_rec: dict, has_data: bool):
+        if not pid or not full_target or full_target == "<Unknown File>":
+            return
+        norm = full_target.strip()
+        if not norm:
+            return
+        res_id = f"{res_kind}:{norm.lower()}"
+        rn = self.resource_nodes.get(res_id)
+        if rn is None:
+            rn = {
+                "id": res_id,
+                "kind": res_kind,
+                "label": short_resource_label(res_kind, norm),
+                "full": norm,
+                "count": 0,
+                "payload_count": 0,
+                "pids": set(),
+            }
+            self.resource_nodes[res_id] = rn
+        rn["count"] += 1
+        if has_data:
+            rn["payload_count"] += 1
+        rn["pids"].add(pid)
+        self._record_edge_op(self.resource_edges, (pid, res_id, res_kind), ts, ev, op_rec, has_data)
+
     def _ingest_jsonl(self):
         global_line = 0
         for jp in self.jsonl_paths:
@@ -365,9 +627,10 @@ class NangaAnalyzer:
                         continue
                     global_line += 1
                     line_no = global_line
-                    self._ingest_record(rec, line_no)
+                    self._ingest_record(rec, line_no, line)
+        self._flush_event_batch()
 
-    def _ingest_record(self, rec: dict, line_no: int):
+    def _ingest_record(self, rec: dict, line_no: int, raw_line: str = ""):
         if True:
             if True:
 
@@ -376,8 +639,10 @@ class NangaAnalyzer:
                 ev    = str(rec.get("event") or "Unknown")
                 pid   = safe_int(rec.get("pid"), 0)
                 ppid  = safe_int(rec.get("ppid"), 0)
+                tid   = safe_int(rec.get("tid"), 0)
                 tpid  = safe_int(rec.get("target_pid"), 0)
                 img   = str(rec.get("image") or "")
+                pimg  = str(rec.get("parent_image") or "")
                 timg  = str(rec.get("target_image") or "")
                 ts    = safe_int(rec.get("timestamp"), 0)
                 ssn   = safe_int(rec.get("ssn"), 0)
@@ -386,11 +651,60 @@ class NangaAnalyzer:
                 returns = rec.get("returns") if isinstance(rec.get("returns"), dict) else {}
                 written = str(rec.get("written_data") or "")
                 scope   = str(rec.get("scope") or "local")
+                dump_file = str(rec.get("dump_file") or "")
+                call_stack = rec.get("call_stack") if isinstance(rec.get("call_stack"), list) else []
+                host    = str(rec.get("host") or params.get("host") or "")
+                sid     = str(rec.get("stream_id") or params.get("stream_id") or "")
+                agent_data = str(rec.get("data") or params.get("data") or "")
+
+                # Normalize agent payload if legacy JSONL put it in data/host
+                if not payload and cat in ("AGENT", "TLS", "HTTP", "USER_AGENT"):
+                    if host:
+                        payload = host
+                    elif ev in ("DLL_LOAD", "PROC_SPAWN", "DNS_QUERY", "TLS_HOST") and agent_data:
+                        payload = agent_data
+
+                written_text = decode_payload_hex(
+                    written,
+                    params.get("Type") if cat == "REGISTRY" else None,
+                ) if written else (
+                    decode_payload_hex(agent_data)
+                    if agent_data and ev not in ("DLL_LOAD", "PROC_SPAWN", "DNS_QUERY", "TLS_HOST")
+                    else ""
+                )
+
+                bytes_len = safe_int(rec.get("bytes_len"), 0)
+                if not bytes_len:
+                    if written:
+                        bytes_len = len(written) // 2
+                    elif agent_data:
+                        is_hex = len(agent_data) % 2 == 0 and all(c in "0123456789abcdefABCDEF" for c in agent_data[:64])
+                        bytes_len = (len(agent_data) // 2) if is_hex else len(agent_data)
+
+                has_data = bool(written or agent_data or dump_file)
+                has_payload = 1 if (has_data or bool(payload)) else 0
+                if has_data:
+                    self.payload_event_count += 1
+
+                status_hex  = str(returns.get("status") or "")
+                status_name = str(returns.get("status_name") or "")
+                params_json = json.dumps(params, ensure_ascii=False) if params else ""
+                returns_json = json.dumps(returns, ensure_ascii=False) if returns else ""
+                call_stack_json = json.dumps(call_stack, ensure_ascii=False) if call_stack else ""
+                real_cpid = safe_int(rec.get("real_creator_pid"), 0)
 
                 self.cat_counts[cat] += 1
                 self.event_counts[ev] += 1
                 if pid:
                     self.pid_event_counts[pid] += 1
+                    self.pid_cat_counts[pid][cat] += 1
+                    if has_data:
+                        self.pid_payload_counts[pid] += 1
+                    if ts:
+                        if pid not in self.pid_first_ts or ts < self.pid_first_ts[pid]:
+                            self.pid_first_ts[pid] = ts
+                        if pid not in self.pid_last_ts or ts > self.pid_last_ts[pid]:
+                            self.pid_last_ts[pid] = ts
                     p = self.processes.setdefault(pid, {
                         "pid": pid, "ppid": ppid, "real_creator_pid": 0,
                         "ppid_spoofed": False, "is_wow64": False,
@@ -405,19 +719,125 @@ class NangaAnalyzer:
                     if rec.get("wow64"):
                         p["is_wow64"] = True
 
-                # Store compact row for SQLite
-                self.db_events.append((
-                    line_no, ts, pid, ppid, tpid, img, timg, cat, ev, ssn, scope,
+                # Ensure target process node exists if target_pid is populated
+                if tpid and tpid > 0:
+                    tp = self.processes.setdefault(tpid, {
+                        "pid": tpid, "ppid": 0, "real_creator_pid": 0,
+                        "ppid_spoofed": False, "is_wow64": False,
+                        "image": timg, "full_path": "", "cmdline": "",
+                        "sha256": "", "signed_status": "UNKNOWN",
+                        "signer": "", "integrity": "Unknown", "privileges": [],
+                    })
+                    if timg and (not tp.get("image") or len(timg) > len(tp["image"])):
+                        tp["image"] = timg
+
+                # Store COMPLETE lossless row for SQLite (no truncation!)
+                self._db_batch.append((
+                    line_no, ts, pid, ppid, tid, tpid, img, pimg, timg, cat, ev, ssn, scope,
+                    1 if rec.get("direct") else 0,
                     1 if rec.get("direct_syscall") else 0,
                     1 if rec.get("indirect_syscall") else 0,
                     1 if rec.get("unbacked_caller") else 0,
                     1 if rec.get("driver_origin") else 0,
                     1 if rec.get("ppid_spoofed") else 0,
+                    real_cpid,
+                    1 if rec.get("wow64") else 0,
                     str(rec.get("user_rip") or ""),
-                    payload[:512],
-                    json.dumps(params, ensure_ascii=False)[:1024] if params else "",
-                    str(returns.get("status_name") or ""),
+                    payload,
+                    params_json,
+                    returns_json,
+                    status_hex,
+                    status_name,
+                    written,
+                    written_text,
+                    agent_data,
+                    sid,
+                    host,
+                    bytes_len,
+                    dump_file,
+                    call_stack_json,
+                    has_payload,
+                    raw_line or json.dumps(rec, ensure_ascii=False),
                 ))
+                if len(self._db_batch) >= 10000:
+                    self._flush_event_batch()
+
+                # Compact op summary for graph edges & offline report.html
+                op_rec = {
+                    "line_no": line_no,
+                    "timestamp": ts,
+                    "pid": pid,
+                    "tid": tid,
+                    "target_pid": tpid,
+                    "category": cat,
+                    "event": ev,
+                    "status_name": status_name,
+                    "payload": payload[:280],
+                    "params": params_json[:320],
+                    "returns": returns_json[:240],
+                    "written_preview": written_text[:200],
+                    "bytes_len": bytes_len,
+                    "dump_file": dump_file,
+                    "has_data": has_data,
+                }
+                if len(self.html_events) < 2500 or (has_data and len(self.html_events) < 4000):
+                    self.html_events.append({
+                        **op_rec,
+                        "image": img,
+                        "target_image": timg,
+                        "written_data": written[:1024] if written else "",
+                        "agent_data": agent_data[:1024] if agent_data else "",
+                    })
+
+                # --- Process exit tracking ---
+                if ev in ("ProcessExit", "ProcessTerminate") or ssn == 2185:
+                    if pid:
+                        self.exited_pids.add(pid)
+                    if tpid:
+                        self.exited_pids.add(tpid)
+
+                # --- Cross-process graph edges from JSONL events ---
+                if pid > 0 and tpid > 0 and pid != tpid:
+                    if ev in SPAWN_EVENTS or ssn == 2184:
+                        self._record_edge_op(self.spawn_edges, (pid, tpid), ts, ev, op_rec, has_data)
+                    else:
+                        kind = "injected" if ev in INJECTION_EVENTS else "interacted"
+                        self._record_edge_op(self.proc_edges, (pid, tpid, kind), ts, ev, op_rec, has_data)
+
+                # --- Resource graph edges from JSONL events ---
+                if cat == "FILE_SYSTEM" and payload and payload != "<Unknown File>":
+                    disp = str(params.get("CreateDisposition") or "")
+                    is_write_or_mut = (
+                        ev in ("NtWriteFile", "NtSetInformationFile", "FileDeleteSnapshot", "NtDeviceIoControlFile", "NtFsControlFile")
+                        or any(k in disp for k in ("CREATE", "OVERWRITE", "SUPERSEDE"))
+                        or has_data
+                        or ("\\windows\\system32\\" not in payload.lower() and "\\windows\\syswow64\\" not in payload.lower() and ev == "NtCreateFile")
+                    )
+                    if is_write_or_mut:
+                        res_kind = "driver" if payload.lower().startswith("\\device\\") and ev == "NtDeviceIoControlFile" else "file"
+                        self._record_resource(pid, res_kind, payload, ts, ev, op_rec, has_data)
+                elif cat == "REGISTRY" and payload:
+                    low_reg = payload.lower()
+                    if (
+                        "SetValue" in ev or "Delete" in ev or "CreateKey" in ev or has_data
+                        or any(k in low_reg for k in ("\\services\\", "\\currentversion\\run", "\\winlogon\\", "\\image file execution options\\", "\\policies\\"))
+                    ):
+                        self._record_resource(pid, "registry", payload, ts, ev, op_rec, has_data)
+                elif cat == "NETWORK":
+                    _, _, rip_g, rport_g, proto_g = parse_ip_port_from_params(params)
+                    if rip_g and rip_g not in ("0.0.0.0", "::"):
+                        ep = f"{proto_g or 'IP'} {rip_g}:{rport_g}"
+                        self._record_resource(pid, "network", ep, ts, ev, op_rec, has_data)
+                elif cat == "DRIVER":
+                    drv_target = payload or str(params.get("DriverName") or params.get("DeviceName") or ev)
+                    self._record_resource(pid, "driver", drv_target, ts, ev, op_rec, has_data)
+                elif cat == "KERNEL" and ev in ("NtLoadDriver", "NtCreateNamedPipeFile") and payload:
+                    self._record_resource(pid, "driver", payload, ts, ev, op_rec, has_data)
+                elif cat in ("AGENT", "TLS", "HTTP", "USER_AGENT"):
+                    if ev in ("DNS_QUERY", "TLS_HOST") and (payload or host):
+                        self._record_resource(pid, "network", payload or host, ts, ev, op_rec, has_data)
+                    elif host and has_data:
+                        self._record_resource(pid, "network", host, ts, ev, op_rec, has_data)
 
                 # --- Process lifecycle ---
                 if cat == "PROCESS" and ev == "ProcessCreate":
@@ -545,27 +965,27 @@ class NangaAnalyzer:
                     "WINHTTP_OUT", "WINHTTP_IN", "WININET_OUT", "WININET_IN",
                     "SOCKET_OUT", "SOCKET_IN", "DNS_QUERY", "OPENSSL_OUT", "OPENSSL_IN"
                 ):
-                    sid  = str(rec.get("stream_id") or params.get("stream_id") or "0")
                     seq  = safe_int(rec.get("seq") or params.get("seq"), line_no)
-                    host = str(rec.get("host") or params.get("host") or "")
-                    data_hex = str(rec.get("data") or params.get("data") or "")
+                    data_hex = agent_data
 
-                    if ev == "DLL_LOAD" and payload:
-                        self.dlls_loaded[pid].add(payload)
-                    elif ev == "DNS_QUERY" and payload:
-                        dq = self.dns_queries.setdefault(payload.lower(), {"pids": set(), "count": 0})
+                    if ev == "DLL_LOAD" and (payload or agent_data):
+                        self.dlls_loaded[pid].add(payload or agent_data)
+                    elif ev == "DNS_QUERY" and (payload or agent_data):
+                        dom = (payload or agent_data).lower()
+                        dq = self.dns_queries.setdefault(dom, {"pids": set(), "count": 0})
                         dq["pids"].add(pid)
                         dq["count"] += 1
-                        self._add_highlight(ts, pid, img, "DNS", ev, payload)
-                    elif ev == "TLS_HOST" and payload:
-                        th = self.tls_hosts.setdefault(payload.lower(), {"pids": set(), "count": 0})
+                        self._add_highlight(ts, pid, img, "DNS", ev, dom)
+                    elif ev == "TLS_HOST" and (payload or host):
+                        th_host = (payload or host).lower()
+                        th = self.tls_hosts.setdefault(th_host, {"pids": set(), "count": 0})
                         th["pids"].add(pid)
                         th["count"] += 1
-                        self.stream_hosts[(pid, sid)] = payload.lower()
-                        self._add_mitre("T1071.001", pid, f"TLS SNI: {payload}")
-                    elif data_hex:
+                        self.stream_hosts[(pid, sid or "0")] = th_host
+                        self._add_mitre("T1071.001", pid, f"TLS SNI: {th_host}")
+                    elif data_hex and ev not in ("DLL_LOAD", "PROC_SPAWN", "DNS_QUERY", "TLS_HOST", "AGENT_ONLINE"):
                         if host:
-                            self.stream_hosts[(pid, sid)] = host
+                            self.stream_hosts[(pid, sid or "0")] = host
                         try:
                             raw_bytes = bytes.fromhex(data_hex)
                         except ValueError:
@@ -573,7 +993,7 @@ class NangaAnalyzer:
                         if raw_bytes:
                             direction = "OUT" if "_OUT" in ev else "IN"
                             family = ev.split("_")[0]
-                            self.agent_chunks[(pid, sid, direction, family)].append((seq, raw_bytes, host))
+                            self.agent_chunks[(pid, sid or "0", direction, family)].append((seq, raw_bytes, host))
 
     def _add_highlight(self, ts, pid, img, cat, ev, detail):
         if len(self.timeline_highlights) < 500:
@@ -763,101 +1183,183 @@ class NangaAnalyzer:
             for pk in iocs["persistence_keys"]:
                 w.writerow(["registry_persistence", pk["key"], pk["key"], pk["value"]])
 
-    def _build_sqlite(self, iocs: dict, db_path: str):
-        if os.path.exists(db_path):
-            os.remove(db_path)
-        conn = sqlite3.connect(db_path)
-        cur = conn.cursor()
-        cur.executescript("""
-            PRAGMA journal_mode = OFF;
-            PRAGMA synchronous = OFF;
-            CREATE TABLE events (
-                line_no INTEGER PRIMARY KEY,
-                timestamp INTEGER,
-                pid INTEGER,
-                ppid INTEGER,
-                target_pid INTEGER,
-                image TEXT,
-                target_image TEXT,
-                category TEXT,
-                event TEXT,
-                ssn INTEGER,
-                scope TEXT,
-                direct_syscall INTEGER,
-                indirect_syscall INTEGER,
-                unbacked_caller INTEGER,
-                driver_origin INTEGER,
-                ppid_spoofed INTEGER,
-                user_rip TEXT,
-                payload TEXT,
-                params_json TEXT,
-                status_name TEXT
-            );
-            CREATE TABLE processes (
-                pid INTEGER PRIMARY KEY,
-                ppid INTEGER,
-                real_creator_pid INTEGER,
-                ppid_spoofed INTEGER,
-                is_wow64 INTEGER,
-                image TEXT,
-                full_path TEXT,
-                cmdline TEXT,
-                sha256 TEXT,
-                signed_status TEXT,
-                signer TEXT,
-                integrity TEXT,
-                privileges TEXT,
-                event_count INTEGER
-            );
-            CREATE TABLE alerts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp INTEGER,
-                severity TEXT,
-                rule TEXT,
-                mitre_id TEXT,
-                pid INTEGER,
-                target_pid INTEGER,
-                image TEXT,
-                detail TEXT
-            );
-            CREATE TABLE iocs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                type TEXT,
-                value TEXT,
-                defanged TEXT,
-                context TEXT
-            );
-            CREATE TABLE http_streams (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                pid INTEGER,
-                image TEXT,
-                stream_id TEXT,
-                family TEXT,
-                direction TEXT,
-                host TEXT,
-                method TEXT,
-                url TEXT,
-                user_agent TEXT,
-                status TEXT,
-                total_bytes INTEGER,
-                preview TEXT
-            );
-            CREATE TABLE dumped_artifacts (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                filename TEXT,
-                kind TEXT,
-                pid INTEGER,
-                size INTEGER,
-                sha256 TEXT,
-                entropy REAL,
-                magic TEXT
-            );
-        """)
+    def _parse_root_pid(self) -> int:
+        base = os.path.basename(self.run_dir)
+        m = re.match(r"^(\d+)-", base)
+        if m:
+            pid = int(m.group(1))
+            if pid > 4 and pid in self.processes:
+                return pid
+        return 0
 
-        cur.executemany(
-            "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            self.db_events,
-        )
+    def _build_process_graph(self) -> dict:
+        alert_counts = collections.Counter()
+        for a in self.alerts:
+            apid = safe_int(a.get("pid"), 0)
+            if apid > 0:
+                alert_counts[apid] += 1
+
+        all_pids = set(self.processes.keys())
+        spawn_pairs = set(self.spawn_edges.keys())
+        for pid, p in self.processes.items():
+            parent = p.get("real_creator_pid", 0) if (p.get("ppid_spoofed") and p.get("real_creator_pid", 0) in all_pids) else p.get("ppid", 0)
+            if parent > 0 and parent != pid and parent in all_pids:
+                spawn_pairs.add((parent, pid))
+
+        children_set = {dst for (_, dst) in spawn_pairs}
+        has_children = {src for (src, _) in spawn_pairs}
+        root_pid = self._parse_root_pid()
+        if not root_pid and self.processes:
+            top = [p for pid, p in self.processes.items() if pid not in children_set] or list(self.processes.values())
+            top.sort(key=lambda p: ((1 if p["pid"] in has_children else 0) * 1_000_000) + self.pid_event_counts.get(p["pid"], 0), reverse=True)
+            root_pid = top[0]["pid"]
+
+        # Descendants of root
+        child_adj = collections.defaultdict(list)
+        for s, d in spawn_pairs:
+            child_adj[s].append(d)
+        tree_desc = set()
+        if root_pid:
+            q = collections.deque([root_pid])
+            while q:
+                cur = q.popleft()
+                for k in child_adj.get(cur, []):
+                    if k not in tree_desc:
+                        tree_desc.add(k)
+                        q.append(k)
+
+        inj_targets = {d for (_, d, k) in self.proc_edges.keys() if k == "injected"}
+        int_targets = {d for (_, d, k) in self.proc_edges.keys() if k == "interacted"}
+
+        nodes = []
+        for pid in sorted(self.processes.keys()):
+            p = self.processes[pid]
+            roles = []
+            if pid == root_pid:
+                roles.append("root")
+            elif pid in tree_desc or pid in children_set:
+                roles.append("child")
+            if pid in inj_targets:
+                roles.append("injected")
+            if pid in int_targets:
+                roles.append("interacted")
+            if not roles:
+                roles.append("other")
+            primary_role = (
+                "root" if pid == root_pid else
+                "injected" if (pid in inj_targets and pid not in tree_desc) else
+                "child" if (pid in tree_desc or pid in children_set) else
+                "interacted" if pid in int_targets else
+                "other"
+            )
+            nodes.append({
+                "pid": pid,
+                "ppid": p.get("ppid", 0),
+                "real_creator_pid": p.get("real_creator_pid", 0),
+                "ppid_spoofed": bool(p.get("ppid_spoofed")),
+                "is_wow64": bool(p.get("is_wow64")),
+                "image": p.get("image") or f"pid_{pid}",
+                "full_path": p.get("full_path", ""),
+                "cmdline": p.get("cmdline", ""),
+                "sha256": p.get("sha256", ""),
+                "signed_status": p.get("signed_status", "UNKNOWN"),
+                "signer": p.get("signer", ""),
+                "integrity": p.get("integrity", "Unknown"),
+                "privileges": p.get("privileges", []),
+                "event_count": self.pid_event_counts.get(pid, 0),
+                "payload_count": self.pid_payload_counts.get(pid, 0),
+                "category_counts": dict(self.pid_cat_counts.get(pid, {})),
+                "alert_count": alert_counts.get(pid, 0),
+                "exited": pid in self.exited_pids,
+                "first_ts": self.pid_first_ts.get(pid, 0),
+                "last_ts": self.pid_last_ts.get(pid, 0),
+                "role": primary_role,
+                "roles": roles,
+            })
+
+        edges = []
+        for s, d in sorted(spawn_pairs):
+            ed = self.spawn_edges.get((s, d))
+            spoofed = bool(self.processes.get(d, {}).get("ppid_spoofed"))
+            edges.append({
+                "src": s,
+                "dst": d,
+                "kind": "child",
+                "apis": sorted(ed["apis"]) if ed else ["ProcessCreate"],
+                "count": ed["count"] if ed else 1,
+                "payload_count": ed["payload_count"] if ed else 0,
+                "first_ts": ed["first_ts"] if ed else 0,
+                "last_ts": ed["last_ts"] if ed else 0,
+                "spoofed": spoofed,
+                "ops": ed["ops"] if ed else [],
+            })
+        for (s, d, kind), ed in sorted(self.proc_edges.items()):
+            edges.append({
+                "src": s,
+                "dst": d,
+                "kind": kind,
+                "apis": sorted(ed["apis"]),
+                "count": ed["count"],
+                "payload_count": ed["payload_count"],
+                "first_ts": ed["first_ts"],
+                "last_ts": ed["last_ts"],
+                "spoofed": False,
+                "ops": ed["ops"],
+            })
+
+        # Select top resource nodes cleanly (prioritize payload-bearing, network, driver, then top files/registry)
+        res_by_kind = collections.defaultdict(list)
+        for rn in self.resource_nodes.values():
+            res_by_kind[rn["kind"]].append(rn)
+        caps = {"network": 40, "driver": 30, "file": 45, "registry": 40}
+        kept_res_ids = set()
+        resource_nodes_out = []
+        for rk, cap in caps.items():
+            items = res_by_kind.get(rk, [])
+            items.sort(key=lambda x: (x["payload_count"], x["count"]), reverse=True)
+            for rn in items[:cap]:
+                kept_res_ids.add(rn["id"])
+                resource_nodes_out.append({
+                    "id": rn["id"],
+                    "kind": rn["kind"],
+                    "label": rn["label"],
+                    "full": rn["full"],
+                    "count": rn["count"],
+                    "payload_count": rn["payload_count"],
+                    "pids": sorted(rn["pids"]),
+                })
+
+        resource_edges_out = []
+        for (pid, res_id, kind), ed in sorted(self.resource_edges.items()):
+            if res_id not in kept_res_ids:
+                continue
+            resource_edges_out.append({
+                "src": pid,
+                "dst_resource": res_id,
+                "kind": kind,
+                "apis": sorted(ed["apis"]),
+                "count": ed["count"],
+                "payload_count": ed["payload_count"],
+                "first_ts": ed["first_ts"],
+                "last_ts": ed["last_ts"],
+                "ops": ed["ops"],
+            })
+
+        return {
+            "root_pid": root_pid,
+            "total_events": self.total_events,
+            "payload_events": self.payload_event_count,
+            "nodes": nodes,
+            "edges": edges,
+            "resource_nodes": resource_nodes_out,
+            "resource_edges": resource_edges_out,
+        }
+
+    def _finalize_sqlite(self, iocs: dict, graph: dict):
+        conn = self._db_conn
+        cur = self._db_cur
+        self._flush_event_batch()
+
         cur.executemany(
             "INSERT OR REPLACE INTO processes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
@@ -910,41 +1412,88 @@ class NangaAnalyzer:
             ],
         )
 
+        # Persist graph nodes & edges built from JSONL events
+        gnode_rows = []
+        for n in graph["nodes"]:
+            gnode_rows.append((
+                f"pid:{n['pid']}", "process", n["pid"], n["image"], n["cmdline"] or n["full_path"] or n["image"],
+                n["role"], n["event_count"], n["payload_count"], 1 if n["exited"] else 0,
+                json.dumps({"roles": n["roles"], "category_counts": n["category_counts"]}, ensure_ascii=False),
+            ))
+        for rn in graph["resource_nodes"]:
+            gnode_rows.append((
+                rn["id"], rn["kind"], 0, rn["label"], rn["full"],
+                rn["kind"], rn["count"], rn["payload_count"], 0,
+                json.dumps({"pids": rn["pids"]}, ensure_ascii=False),
+            ))
+        cur.executemany("INSERT OR REPLACE INTO graph_nodes VALUES (?,?,?,?,?,?,?,?,?,?)", gnode_rows)
+
+        gedge_rows = []
+        for e in graph["edges"]:
+            gedge_rows.append((
+                f"pid:{e['src']}", f"pid:{e['dst']}", e["kind"],
+                json.dumps(e["apis"], ensure_ascii=False), e["count"], e["payload_count"],
+                e["first_ts"], e["last_ts"], json.dumps(e["ops"], ensure_ascii=False),
+            ))
+        for e in graph["resource_edges"]:
+            gedge_rows.append((
+                f"pid:{e['src']}", e["dst_resource"], e["kind"],
+                json.dumps(e["apis"], ensure_ascii=False), e["count"], e["payload_count"],
+                e["first_ts"], e["last_ts"], json.dumps(e["ops"], ensure_ascii=False),
+            ))
+        cur.executemany(
+            "INSERT INTO graph_edges(src_id,dst_id,kind,apis_json,count,payload_count,first_ts,last_ts,ops_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            gedge_rows,
+        )
+
         # Indexes + Prebuilt Analyst Views
         cur.executescript("""
             CREATE INDEX idx_ev_pid ON events(pid);
+            CREATE INDEX idx_ev_tid ON events(tid);
             CREATE INDEX idx_ev_cat ON events(category);
             CREATE INDEX idx_ev_event ON events(event);
             CREATE INDEX idx_ev_tpid ON events(target_pid);
             CREATE INDEX idx_ev_ts ON events(timestamp);
+            CREATE INDEX idx_ev_has_payload ON events(has_payload);
+            CREATE INDEX idx_ev_dump ON events(dump_file) WHERE dump_file != '';
 
             CREATE VIEW v_process_tree AS
             SELECT pid, ppid, real_creator_pid, ppid_spoofed, image, signed_status, signer, integrity, privileges, event_count, cmdline
             FROM processes ORDER BY pid;
 
             CREATE VIEW v_injections AS
-            SELECT timestamp, pid, image, event, target_pid, target_image, payload, params_json, status_name
+            SELECT line_no, timestamp, pid, image, event, target_pid, target_image, payload, params_json, returns_json, written_data_text, dump_file, status_name
             FROM events
             WHERE scope = 'remote' AND event IN ('NtAllocateVirtualMemory','NtProtectVirtualMemory','NtWriteVirtualMemory','NtCreateThreadEx','NtQueueApcThread','NtSetContextThread','NtUnmapViewOfSection','NtMapViewOfSection');
 
+            CREATE VIEW v_payload_events AS
+            SELECT line_no, timestamp, pid, image, category, event, target_pid, target_image, payload, bytes_len, written_data_text, dump_file, status_name
+            FROM events
+            WHERE written_data != '' OR agent_data != '' OR dump_file != '';
+
+            CREATE VIEW v_cross_process_ops AS
+            SELECT line_no, timestamp, pid, image, event, target_pid, target_image, scope, direct, payload, params_json, returns_json, written_data_text, dump_file, status_name
+            FROM events
+            WHERE pid > 0 AND target_pid > 0 AND pid != target_pid;
+
             CREATE VIEW v_network_flows AS
-            SELECT timestamp, pid, image, event, payload, params_json
-            FROM events WHERE category = 'NETWORK' OR event IN ('DNS_QUERY','TLS_HOST');
+            SELECT line_no, timestamp, pid, image, event, host, payload, params_json, bytes_len, written_data_text
+            FROM events WHERE category = 'NETWORK' OR event IN ('DNS_QUERY','TLS_HOST','TLS_OUT_PLAIN','TLS_IN_PLAIN','WINHTTP_OUT','WINHTTP_IN','WININET_OUT','WININET_IN','OPENSSL_OUT','OPENSSL_IN');
 
             CREATE VIEW v_file_changes AS
-            SELECT timestamp, pid, image, event, payload, params_json, status_name
+            SELECT line_no, timestamp, pid, image, event, payload, params_json, written_data_text, dump_file, status_name
             FROM events WHERE category = 'FILE_SYSTEM' AND event IN ('NtCreateFile','NtWriteFile','NtSetInformationFile','FileDeleteSnapshot');
 
             CREATE VIEW v_reg_changes AS
-            SELECT timestamp, pid, image, event, payload, params_json
+            SELECT line_no, timestamp, pid, image, event, payload, params_json, written_data_text, status_name
             FROM events WHERE category = 'REGISTRY' AND (event LIKE '%SetValue%' OR event LIKE '%Delete%');
 
             CREATE VIEW v_evasion_syscalls AS
-            SELECT timestamp, pid, image, event, direct_syscall, indirect_syscall, unbacked_caller, ppid_spoofed, user_rip, payload
+            SELECT line_no, timestamp, pid, image, event, direct_syscall, indirect_syscall, unbacked_caller, ppid_spoofed, user_rip, payload, call_stack_json
             FROM events WHERE direct_syscall=1 OR indirect_syscall=1 OR unbacked_caller=1 OR ppid_spoofed=1;
 
             CREATE VIEW v_driver_activity AS
-            SELECT timestamp, pid, image, event, driver_origin, payload, params_json, status_name
+            SELECT line_no, timestamp, pid, image, event, driver_origin, payload, params_json, returns_json, status_name
             FROM events WHERE category='DRIVER' OR driver_origin=1 OR event='NtLoadDriver';
 
             CREATE VIEW v_unsigned_processes AS
@@ -953,8 +1502,10 @@ class NangaAnalyzer:
         """)
         conn.commit()
         conn.close()
+        self._db_conn = None
+        self._db_cur = None
 
-    def _build_html_report(self, summary: dict, iocs: dict, out_path: str):
+    def _build_html_report(self, summary: dict, iocs: dict, graph: dict, out_path: str):
         score   = summary["risk_score"]
         verdict = summary["verdict"]
         vcolor  = {"MALICIOUS": "#ef4444", "SUSPICIOUS": "#f59e0b", "LOW": "#3b82f6", "BENIGN": "#10b981"}[verdict]
@@ -973,10 +1524,13 @@ class NangaAnalyzer:
                 cards.append(f"<div class='{cls}' title='{ev_str}'><div class='tid'>{tid}{badge}</div><div class='tname'>{html.escape(name)}</div></div>")
             tactic_cols.append(f"<div class='tactic'><h4>{html.escape(tac)}</h4>{''.join(cards)}</div>")
 
-        # Embed JSON data safely for interactive tables & copy button
+        # Embed JSON data safely for interactive tables, graph & op-by-op events
         payload_data = json.dumps({
             "alerts": self.alerts[:500],
             "processes": sorted(self.processes.values(), key=lambda x: x["pid"]),
+            "graph": graph,
+            "events": self.html_events,
+            "total_events": self.total_events,
             "files_created": [{"path": k, **v} for k, v in list(self.files_created.items())[:300]],
             "files_written": [{"path": k, **v} for k, v in sorted(self.files_written.items(), key=lambda kv: kv[1]["bytes"], reverse=True)[:300]],
             "files_deleted": [{"path": k, **v} for k, v in list(self.files_deleted.items())[:200]],
@@ -1068,6 +1622,8 @@ pre {{ margin:4px 0 0; padding:8px; background:#090d14; border:1px solid var(--b
 <section>
   <div class="tabs">
     <button class="tab active" onclick="showTab('alerts',this)">Alerts ({len(self.alerts)})</button>
+    <button class="tab" onclick="showTab('graph',this)">Op-by-Op Graph ({len(graph['edges']) + len(graph['resource_edges'])})</button>
+    <button class="tab" onclick="showTab('events',this)">All Events &amp; Payloads ({len(self.html_events):,}/{self.total_events:,})</button>
     <button class="tab" onclick="showTab('procs',this)">Process Tree &amp; Identity ({len(self.processes)})</button>
     <button class="tab" onclick="showTab('diff',this)">System Artifact Diff</button>
     <button class="tab" onclick="showTab('net',this)">Network &amp; HTTP/TLS ({len(self.http_streams)})</button>
@@ -1077,6 +1633,8 @@ pre {{ margin:4px 0 0; padding:8px; background:#090d14; border:1px solid var(--b
   </div>
   <input id="filterBox" class="search" placeholder="Filter current table..." oninput="renderActive()"/>
   <div id="panel-alerts" class="panel"></div>
+  <div id="panel-graph" class="panel hidden"></div>
+  <div id="panel-events" class="panel hidden"></div>
   <div id="panel-procs" class="panel hidden"></div>
   <div id="panel-diff" class="panel hidden"></div>
   <div id="panel-net" class="panel hidden"></div>
@@ -1143,6 +1701,41 @@ function renderActive() {{
     const rows = D.dumps.filter(x=>matchQ(x,q)).map(d =>
       `<tr><td><span class="badge b-warn">${{esc(d.kind)}}</span></td><td><b>${{esc(d.filename)}}</b></td><td>${{d.pid}}</td><td>${{d.size}} B</td><td>${{d.entropy}}</td><td>${{esc(d.magic)}}</td><td style="font-size:10px">${{esc(d.sha256)}}<pre>${{esc((d.strings||[]).join('\\n'))}}</pre></td></tr>`).join('');
     document.getElementById('panel-dumps').innerHTML = `<table><thead><tr><th>Kind</th><th>File</th><th>PID</th><th>Size</th><th>Entropy</th><th>Type</th><th>SHA-256 &amp; Strings</th></tr></thead><tbody>${{rows || '<tr><td colspan=7>No dumped payloads</td></tr>'}}</tbody></table>`;
+  }} else if (activeTab === 'graph') {{
+    const g = D.graph || {{nodes:[], edges:[], resource_nodes:[], resource_edges:[]}};
+    const pName = pid => {{ const n = (g.nodes||[]).find(x=>x.pid===pid); return n ? `${{n.image}} (${{pid}})` : `pid_${{pid}}`; }};
+    const rMap = new Map((g.resource_nodes||[]).map(r=>[r.id, r]));
+    const procEdges = (g.edges||[]).filter(e=>matchQ(e,q)).map(e=>{{
+      const opsHtml = (e.ops||[]).slice(0,15).map(o=>`<div>#${{o.line_no}} <b>${{esc(o.event)}}</b> ${{esc(o.status_name||'')}} ${{esc(o.payload||o.params||'')}} ${{o.written_preview ? ' | DATA: '+esc(o.written_preview) : ''}}</div>`).join('');
+      const cls = e.kind==='injected' ? 'b-crit' : e.kind==='child' ? 'b-ok' : 'b-high';
+      return `<tr><td><span class="badge ${{cls}}">${{esc(e.kind.toUpperCase())}}</span></td><td><b>${{esc(pName(e.src))}}</b></td><td><b>${{esc(pName(e.dst))}}</b></td><td>${{esc((e.apis||[]).join(', '))}} (×${{e.count}})</td><td><details><summary>${{(e.ops||[]).length}} op(s)${{e.payload_count ? ' · '+e.payload_count+' w/ data' : ''}}</summary><pre>${{opsHtml || '(none)'}}</pre></details></td></tr>`;
+    }}).join('');
+    const resEdges = (g.resource_edges||[]).filter(e=>matchQ(e,q) || matchQ(rMap.get(e.dst_resource),q)).map(e=>{{
+      const rn = rMap.get(e.dst_resource) || {{label:e.dst_resource, full:e.dst_resource}};
+      const opsHtml = (e.ops||[]).slice(0,15).map(o=>`<div>#${{o.line_no}} <b>${{esc(o.event)}}</b> ${{esc(o.status_name||'')}} ${{esc(o.params||'')}} ${{o.written_preview ? ' | DATA: '+esc(o.written_preview) : ''}}</div>`).join('');
+      return `<tr><td><span class="badge b-med">${{esc(e.kind.toUpperCase())}}</span></td><td><b>${{esc(pName(e.src))}}</b></td><td title="${{esc(rn.full)}}">${{esc(rn.full)}}</td><td>${{esc((e.apis||[]).join(', '))}} (×${{e.count}})</td><td><details><summary>${{(e.ops||[]).length}} op(s)${{e.payload_count ? ' · '+e.payload_count+' w/ data' : ''}}</summary><pre>${{opsHtml || '(none)'}}</pre></details></td></tr>`;
+    }}).join('');
+    document.getElementById('panel-graph').innerHTML = `
+      <h2>Process-to-Process Relationships (${{(g.edges||[]).length}})</h2>
+      <table><thead><tr><th>Kind</th><th>Source Process</th><th>Target Process</th><th>APIs &amp; Count</th><th>Op-by-Op Sequence</th></tr></thead><tbody>${{procEdges || '<tr><td colspan=5>No cross-process edges</td></tr>'}}</tbody></table>
+      <h2>Process-to-Resource Activity Graph (${{(g.resource_edges||[]).length}})</h2>
+      <table><thead><tr><th>Resource Type</th><th>Process</th><th>Resource Target</th><th>APIs &amp; Count</th><th>Op-by-Op Sequence</th></tr></thead><tbody>${{resEdges || '<tr><td colspan=5>No resource edges</td></tr>'}}</tbody></table>`;
+  }} else if (activeTab === 'events') {{
+    const evs = (D.events||[]).filter(x=>matchQ(x,q)).slice(0, 800);
+    const rows = evs.map(e=>{{
+      const dataBadge = e.has_data ? `<span class="badge b-warn">DATA ${{e.bytes_len||0}}B</span>` : '';
+      const dumpBadge = e.dump_file ? `<span class="badge b-crit">DUMP</span>` : '';
+      const extra = [
+        e.params ? 'params: ' + e.params : '',
+        e.returns ? 'returns: ' + e.returns : '',
+        e.written_preview ? 'decoded: ' + e.written_preview : '',
+        e.written_data ? 'written_hex: ' + e.written_data : '',
+        e.agent_data ? 'agent_data: ' + e.agent_data : '',
+        e.dump_file ? 'dump_file: ' + e.dump_file : '',
+      ].filter(Boolean).join('\\n');
+      return `<tr><td>#${{e.line_no}}</td><td>${{esc(e.image)}} (${{e.pid}}/${{e.tid}})</td><td>${{esc(e.category)}}</td><td><b>${{esc(e.event)}}</b> ${{dataBadge}}${{dumpBadge}}</td><td>${{e.target_pid ? esc(e.target_image)+'('+e.target_pid+')' : '-'}}</td><td>${{esc(e.status_name||'')}}</td><td><div>${{esc(e.payload||'')}}</div>${{extra ? `<details><summary>Params / Returns / Payload</summary><pre>${{esc(extra)}}</pre></details>` : ''}}</td></tr>`;
+    }}).join('');
+    document.getElementById('panel-events').innerHTML = `<div class="sub" style="margin-bottom:8px">Showing ${{evs.length}} of ${{(D.events||[]).length}} embedded op-by-op events (all ${{D.total_events.toLocaleString()}} full lossless records + raw JSONL are indexed in session.db).</div><table><thead><tr><th>#</th><th>Process (PID/TID)</th><th>Cat</th><th>Event</th><th>Target</th><th>Status</th><th>Payload &amp; Details</th></tr></thead><tbody>${{rows || '<tr><td colspan=7>No matching events</td></tr>'}}</tbody></table>`;
   }} else if (activeTab === 'timeline') {{
     const rows = D.timeline.filter(x=>matchQ(x,q)).map(t =>
       `<tr><td>${{t.timestamp}}</td><td>${{esc(t.image)}} (${{t.pid}})</td><td>${{esc(t.category)}}</td><td><b>${{esc(t.event)}}</b></td><td>${{esc(t.detail)}}</td></tr>`).join('');
@@ -1157,14 +1750,17 @@ renderActive();
             f.write(html_doc)
 
     def run(self):
+        db_path = os.path.join(self.run_dir, "session.db")
         self._load_processes_json()
         self._load_alerts_jsonl()
         self._scan_dumped_files()
+        self._init_sqlite_events(db_path)
         self._ingest_jsonl()
         self._reconstruct_http_streams()
 
         score, verdict = self._compute_score()
         iocs = self._build_iocs()
+        graph = self._build_process_graph()
 
         mitre_summary = {
             tid: {
@@ -1183,12 +1779,19 @@ renderActive();
             "risk_score": score,
             "verdict": verdict,
             "total_events": self.total_events,
+            "payload_events": self.payload_event_count,
             "categories": dict(self.cat_counts),
             "top_events": self.event_counts.most_common(25),
             "alert_count": len(self.alerts),
             "mitre_attack": mitre_summary,
             "process_count": len(self.processes),
             "processes": sorted(self.processes.values(), key=lambda x: x["pid"]),
+            "graph_stats": {
+                "process_nodes": len(graph["nodes"]),
+                "process_edges": len(graph["edges"]),
+                "resource_nodes": len(graph["resource_nodes"]),
+                "resource_edges": len(graph["resource_edges"]),
+            },
             "artifact_diff": {
                 "files_created": self.files_created,
                 "files_written": self.files_written,
@@ -1202,26 +1805,29 @@ renderActive();
         }
 
         summary_path = os.path.join(self.run_dir, "summary.json")
+        graph_path   = os.path.join(self.run_dir, "process_graph.json")
         iocs_path    = os.path.join(self.run_dir, "iocs.json")
         csv_path     = os.path.join(self.run_dir, "iocs.csv")
         stix_path    = os.path.join(self.run_dir, "iocs_stix.json")
         http_path    = os.path.join(self.run_dir, "http_streams.json")
-        db_path      = os.path.join(self.run_dir, "session.db")
         html_path    = os.path.join(self.run_dir, "report.html")
 
         with open(summary_path, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)
+        with open(graph_path, "w", encoding="utf-8") as f:
+            json.dump(graph, f, indent=2)
         with open(iocs_path, "w", encoding="utf-8") as f:
             json.dump(iocs, f, indent=2)
         self._export_iocs_csv(iocs, csv_path)
         self._export_stix_bundle(iocs, stix_path)
         with open(http_path, "w", encoding="utf-8") as f:
             json.dump(self.http_streams, f, indent=2)
-        self._build_sqlite(iocs, db_path)
-        self._build_html_report(summary, iocs, html_path)
+        self._finalize_sqlite(iocs, graph)
+        self._build_html_report(summary, iocs, graph, html_path)
 
         print(f"[+] Nanga Analysis Complete: {verdict} (Risk Score: {score}/100)")
-        print(f"    Events: {self.total_events:,} | Processes: {len(self.processes)} | Alerts: {len(self.alerts)} | ATT&CK: {len(mitre_summary)}")
+        print(f"    Events: {self.total_events:,} ({self.payload_event_count:,} w/ data payloads) | Processes: {len(self.processes)} | Alerts: {len(self.alerts)} | ATT&CK: {len(mitre_summary)}")
+        print(f"    Graph  : {graph_path} ({len(graph['nodes'])} procs, {len(graph['edges'])} proc edges, {len(graph['resource_nodes'])} resources)")
         print(f"    Report : {html_path}")
         print(f"    SQLite : {db_path}")
         print(f"    Summary: {summary_path}")

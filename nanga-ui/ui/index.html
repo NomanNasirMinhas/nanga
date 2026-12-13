@@ -291,8 +291,8 @@
 
         <div class="tabs" id="session-tabs">
           <button class="tab active" data-tab="overview">Overview &amp; MITRE</button>
-          <button class="tab" data-tab="processes">Process Graph &amp; Tree</button>
-          <button class="tab" data-tab="timeline">Timeline (SQLite)</button>
+          <button class="tab" data-tab="processes">Event Graph &amp; Processes</button>
+          <button class="tab" data-tab="timeline">Events &amp; Payloads</button>
           <button class="tab" data-tab="diff">Artifact Diff</button>
           <button class="tab" data-tab="network">Network &amp; HTTP</button>
           <button class="tab" data-tab="iocs">IOCs &amp; STIX</button>
@@ -338,11 +338,18 @@
           <div class="card graph-card">
             <div class="graph-toolbar">
               <div class="graph-toolbar-left">
-                <h3>Process Relationship Graph</h3>
+                <div>
+                  <h3>Event &amp; Process Relationship Graph</h3>
+                  <div class="muted mono" id="gr-stats" style="font-size:10.5px;margin-top:2px">Click any node or edge to inspect op-by-op events &amp; payloads</div>
+                </div>
                 <div class="graph-legend">
-                  <label class="legend-chk"><input type="checkbox" id="gr-show-child" checked /><span class="leg-line leg-child"></span> Parent → Child</label>
-                  <label class="legend-chk"><input type="checkbox" id="gr-show-injected" checked /><span class="leg-line leg-injected"></span> Injected Into</label>
-                  <label class="legend-chk"><input type="checkbox" id="gr-show-interacted" checked /><span class="leg-line leg-interacted"></span> Interacted With</label>
+                  <label class="legend-chk"><input type="checkbox" id="gr-show-child" checked /><span class="leg-line leg-child"></span> Child</label>
+                  <label class="legend-chk"><input type="checkbox" id="gr-show-injected" checked /><span class="leg-line leg-injected"></span> Injected</label>
+                  <label class="legend-chk"><input type="checkbox" id="gr-show-interacted" checked /><span class="leg-line leg-interacted"></span> Interacted</label>
+                  <label class="legend-chk"><input type="checkbox" id="gr-show-file" checked /><span class="leg-line leg-file"></span> Files</label>
+                  <label class="legend-chk"><input type="checkbox" id="gr-show-registry" /><span class="leg-line leg-registry"></span> Registry</label>
+                  <label class="legend-chk"><input type="checkbox" id="gr-show-network" checked /><span class="leg-line leg-network"></span> Network</label>
+                  <label class="legend-chk"><input type="checkbox" id="gr-show-driver" checked /><span class="leg-line leg-driver"></span> Drivers</label>
                   <label class="legend-chk"><input type="checkbox" id="gr-hide-excluded" /> Hide Excluded</label>
                 </div>
               </div>
@@ -359,7 +366,7 @@
                 <div class="graph-empty hidden" id="graph-empty">No process graph data available for this session.</div>
               </div>
               <div class="graph-inspector" id="graph-inspector">
-                <div class="empty-hint">Click any process node to inspect its identity, relationships (children, injections, interactions), filter the timeline, or exclude it from analysis.</div>
+                <div class="empty-hint">Click any process node, resource node, or edge to inspect its op-by-op event sequence, payloads, and relationships.</div>
               </div>
             </div>
           </div>
@@ -400,7 +407,7 @@
           </div>
         </div>
 
-        <!-- TAB: TIMELINE (SQLITE PAGINATED) -->
+        <!-- TAB: EVENTS & PAYLOADS (LOSSLESS SQLITE / JSONL) -->
         <div class="tab-panel hidden" id="tab-timeline">
           <div class="card">
             <div class="toolbar">
@@ -416,13 +423,19 @@
                 <option value="DRIVER">DRIVER</option>
                 <option value="AGENT">AGENT</option>
                 <option value="TLS">TLS</option>
+                <option value="etw-ti">ETW-TI</option>
               </select>
               <input type="number" id="tl-pid" class="input input-pid mono" placeholder="PID" />
-              <input type="text" id="tl-search" class="input grow" placeholder="Search event, image, path, params..." />
-              <label class="chk-inline"><input type="checkbox" id="tl-evasion" /> Evasion Only</label>
-              <label class="chk-inline"><input type="checkbox" id="tl-remote" /> Remote Only</label>
+              <input type="text" id="tl-search" class="input grow" placeholder="Search event, image, path, params, returns, payload, hex..." />
+              <label class="chk-inline"><input type="checkbox" id="tl-data-only" /> Has Data/Dump</label>
+              <label class="chk-inline"><input type="checkbox" id="tl-evasion" /> Evasion</label>
+              <label class="chk-inline"><input type="checkbox" id="tl-remote" /> Remote</label>
               <button class="btn btn-sm btn-primary" id="tl-apply">Filter</button>
               <button class="btn btn-sm" id="tl-reset" title="Clear timeline filters">Reset</button>
+            </div>
+            <div class="tl-context-bar hidden" id="tl-context-bar">
+              <span class="mono" id="tl-context-label"></span>
+              <button class="btn btn-xs" id="tl-context-clear">Clear Scope</button>
             </div>
             <div class="pager-bar">
               <span class="muted" id="tl-status">0 events</span>
@@ -435,12 +448,12 @@
             <div class="split-pane">
               <div class="table-wrap tall">
                 <table class="tbl tbl-compact">
-                  <thead><tr><th>#</th><th>PID</th><th>Image</th><th>Cat</th><th>Event</th><th>Target</th><th>Flags</th><th>Payload / Params</th><th>Status</th></tr></thead>
+                  <thead><tr><th>#</th><th>PID/TID</th><th>Image</th><th>Cat</th><th>Event</th><th>Target</th><th>Flags / Data</th><th>Payload / Decoded Data</th><th>Status</th></tr></thead>
                   <tbody id="tl-body"></tbody>
                 </table>
               </div>
               <div class="inspector" id="tl-inspector">
-                <div class="empty-hint">Click any event row to inspect full JSON parameters, flags, and RIP.</div>
+                <div class="empty-hint">Click any event row to inspect full untruncated parameters, return values, hex/ASCII payload, call stack, and raw JSONL.</div>
               </div>
             </div>
           </div>
@@ -513,6 +526,8 @@
         <div class="tab-panel hidden" id="tab-sql">
           <div class="card">
             <div class="view-pills" id="sql-quick-views">
+              <button class="btn btn-xs" data-sql="SELECT * FROM v_payload_events LIMIT 200">v_payload_events</button>
+              <button class="btn btn-xs" data-sql="SELECT * FROM v_cross_process_ops LIMIT 200">v_cross_process_ops</button>
               <button class="btn btn-xs" data-sql="SELECT * FROM v_process_tree">v_process_tree</button>
               <button class="btn btn-xs" data-sql="SELECT * FROM v_injections">v_injections</button>
               <button class="btn btn-xs" data-sql="SELECT * FROM v_evasion_syscalls">v_evasion_syscalls</button>
@@ -521,6 +536,7 @@
               <button class="btn btn-xs" data-sql="SELECT * FROM v_file_changes LIMIT 200">v_file_changes</button>
               <button class="btn btn-xs" data-sql="SELECT * FROM v_reg_changes LIMIT 200">v_reg_changes</button>
               <button class="btn btn-xs" data-sql="SELECT * FROM v_driver_activity LIMIT 200">v_driver_activity</button>
+              <button class="btn btn-xs" data-sql="SELECT * FROM graph_edges LIMIT 200">graph_edges</button>
             </div>
             <div class="form-row" style="margin-top:8px">
               <textarea id="sql-input" class="sql-textarea" rows="3">SELECT * FROM v_evasion_syscalls LIMIT 100;</textarea>
