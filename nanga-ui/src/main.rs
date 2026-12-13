@@ -102,6 +102,26 @@ fn reanalyze_session(run_dir: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn replay_nbin_session(run_dir: String, filter_pids: Option<Vec<u32>>) -> Result<String, String> {
+    sessions::replay_nbin_session(&run_dir, filter_pids)
+}
+
+#[tauri::command]
+fn load_session_notes(run_dir: String) -> Result<Value, String> {
+    sessions::load_session_notes(&run_dir)
+}
+
+#[tauri::command]
+fn save_session_notes(run_dir: String, notes: Value) -> Result<(), String> {
+    sessions::save_session_notes(&run_dir, notes)
+}
+
+#[tauri::command]
+fn compare_sessions(run_dir_a: String, run_dir_b: String) -> Result<Value, String> {
+    sessions::compare_sessions(&run_dir_a, &run_dir_b)
+}
+
+#[tauri::command]
 fn delete_session(run_dir: String) -> Result<(), String> {
     sessions::delete_session(&run_dir)
 }
@@ -156,6 +176,10 @@ fn main() {
             run_custom_sql,
             read_dump_preview,
             reanalyze_session,
+            replay_nbin_session,
+            load_session_notes,
+            save_session_notes,
+            compare_sessions,
             delete_session,
             open_path,
             open_in_wireshark,

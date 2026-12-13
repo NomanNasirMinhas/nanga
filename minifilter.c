@@ -727,7 +727,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
         return status;
     }
 
-    DbgPrint("[Minifilter] Nanga File System Sensor v2 Active (stream-ctx, skip-paging-io, per-CPU).\n");
+    if (g_RingBuffer) {
+        PSYSCALL_LOG_BUFFER lb = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+        InterlockedOr((volatile LONG*)&lb->DriverHealthFlags, (LONG)NANGA_HEALTH_MINIFILTER_OK);
+    }
+    DbgPrint("[Minifilter] Nanga File System Sensor v3 Active (stream-ctx, skip-paging-io, per-CPU).\n");
     return STATUS_SUCCESS;
 }
 
@@ -739,6 +743,10 @@ NTSTATUS FilterUnload(FLT_FILTER_UNLOAD_FLAGS Flags) {
     }
     PVOID rb = InterlockedExchangePointer(&g_RingBuffer, NULL);
     MemoryBarrier();
+    if (rb) {
+        PSYSCALL_LOG_BUFFER lb = (PSYSCALL_LOG_BUFFER)rb;
+        InterlockedAnd((volatile LONG*)&lb->DriverHealthFlags, ~(LONG)NANGA_HEALTH_MINIFILTER_OK);
+    }
     MfUnlockRingBuffer();
     if (rb) MmUnmapViewInSystemSpace(rb);
     if (g_hSection) { ZwClose(g_hSection); g_hSection = NULL; }

@@ -46,16 +46,24 @@ MITRE_CATALOG = {
     "T1134.004": ("Defense Evasion", "Parent PID Spoofing", 30),
     "T1134.001": ("Privilege Escalation", "Token Impersonation / Privilege Manipulation", 18),
     "T1003.001": ("Credential Access", "LSASS Memory Access", 40),
+    "T1003.002": ("Credential Access", "SAM / Security Hive / NTDS Access", 40),
     "T1547.001": ("Persistence",     "Registry Run Keys / Startup Folder", 22),
     "T1543.003": ("Persistence",     "Windows Service Creation / Modification", 20),
     "T1546.012": ("Persistence",     "Image File Execution Options Injection", 25),
+    "T1053.005": ("Persistence",     "Scheduled Task / Job Creation", 20),
+    "T1059.001": ("Execution",       "PowerShell Encoded / Download Cradle", 22),
+    "T1047":     ("Execution",       "Windows Management Instrumentation (WMI)", 18),
+    "T1218":     ("Defense Evasion", "System Binary Proxy Execution (LOLBin)", 20),
     "T1068":     ("Privilege Escalation", "BYOVD / Kernel Driver Exploitation Primitive", 35),
     "T1027":     ("Defense Evasion", "Obfuscated / Packed Payload (RWX / High Entropy)", 20),
     "T1622":     ("Defense Evasion", "Debugger Evasion (ThreadHideFromDebugger)", 18),
     "T1070.004": ("Defense Evasion", "Indicator Removal: File Deletion", 10),
+    "T1071":     ("Command and Control", "Application Layer / Named Pipe C2", 18),
     "T1071.001": ("Command and Control", "Web Protocols (HTTP/HTTPS/TLS)", 12),
     "T1057":     ("Discovery",       "Process / System Information Discovery", 6),
-    "T1562.001": ("Defense Evasion", "Impair Defenses / Critical Process Flag", 22),
+    "T1562.001": ("Defense Evasion", "Impair Defenses / AV-EDR Kill / Tampering", 30),
+    "T1489":     ("Impact",          "Service Stop / Disruption", 25),
+    "T1490":     ("Impact",          "Inhibit System Recovery (Shadow Copy Delete)", 35),
 }
 
 ALERT_TO_MITRE = {
@@ -64,6 +72,7 @@ ALERT_TO_MITRE = {
     "UNBACKED_CALLER_MEMORY":  "T1027",
     "PPID_SPOOFING":           "T1134.004",
     "LSASS_CREDENTIAL_ACCESS": "T1003.001",
+    "CREDENTIAL_HIVE_ACCESS":  "T1003.002",
     "PROCESS_HOLLOWING":       "T1055.012",
     "REMOTE_INJECTION_CHAIN":  "T1055.001",
     "RWX_MEMORY_PROTECTION":   "T1027",
@@ -73,6 +82,14 @@ ALERT_TO_MITRE = {
     "TOKEN_PRIVILEGE_ABUSE":   "T1134.001",
     "ANTI_DEBUG_HIDE_THREAD":  "T1622",
     "CRITICAL_PROCESS_FLAG":   "T1562.001",
+    "AV_EDR_KILL_ATTEMPT":     "T1562.001",
+    "AMSI_ETW_TAMPERING":      "T1562.001",
+    "SERVICE_TAMPERING":       "T1543.003",
+    "SERVICE_STOP_COMMAND":    "T1489",
+    "SHADOW_COPY_DELETION":    "T1490",
+    "WMI_OR_SCHTASK_EXEC":     "T1053.005",
+    "SCHTASK_PERSISTENCE":     "T1053.005",
+    "NAMED_PIPE_C2":           "T1071",
     "REGISTRY_PERSISTENCE":    "T1547.001",
     "DUMPED_PE_PAYLOAD":       "T1027",
     "HIGH_ENTROPY_PAYLOAD":    "T1027",
@@ -81,8 +98,18 @@ ALERT_TO_MITRE = {
 TACTIC_ORDER = [
     "Execution", "Persistence", "Privilege Escalation",
     "Defense Evasion", "Credential Access", "Discovery",
-    "Command and Control",
+    "Command and Control", "Impact",
 ]
+
+SECURITY_PROC_TOKENS = (
+    "msmpeng", "mpdefendercore", "nissrv", "mssense", "senseir", "securityhealth",
+    "csfalcon", "sentinelagent", "sentinelone", "cb.exe", "carbonblack", "cylancesvc",
+    "ekrn.exe", "avp.exe", "mcshield", "sophos", "sysmon", "windefend", "crowdstrike",
+)
+
+INDIRECT_SPAWN_HOSTS = {
+    "services.exe", "wmiprvse.exe", "svchost.exe", "dllhost.exe", "taskeng.exe", "taskhostw.exe",
+}
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -272,15 +299,22 @@ def parse_ip_port_from_params(params: dict):
 # Core Analyzer
 # ---------------------------------------------------------------------------
 class NangaAnalyzer:
-    def __init__(self, target_path: str):
+    def __init__(self, target_path: str, use_raw: bool = False):
         if os.path.isdir(target_path):
             self.run_dir = os.path.abspath(target_path)
-            self.jsonl_paths = self._find_all_jsonls(self.run_dir)
+            self.raw_jsonl_paths = self._find_raw_jsonls(self.run_dir)
+            self.raw_jsonl_path = self.raw_jsonl_paths[0] if self.raw_jsonl_paths else ""
+            if use_raw and self.raw_jsonl_paths:
+                self.jsonl_paths = self.raw_jsonl_paths
+            else:
+                self.jsonl_paths = self._find_all_jsonls(self.run_dir)
             self.jsonl_path = self.jsonl_paths[0] if self.jsonl_paths else ""
         else:
             self.jsonl_path = os.path.abspath(target_path)
             self.jsonl_paths = [self.jsonl_path]
             self.run_dir = os.path.dirname(self.jsonl_path)
+            self.raw_jsonl_paths = self._find_raw_jsonls(self.run_dir)
+            self.raw_jsonl_path = self.raw_jsonl_paths[0] if self.raw_jsonl_paths else ""
 
         self.alerts_path = os.path.join(self.run_dir, "alerts.jsonl")
         self.procs_path  = os.path.join(self.run_dir, "processes.json")
@@ -288,6 +322,8 @@ class NangaAnalyzer:
 
         self.processes = {}       # pid -> dict
         self.alerts = []          # list of alert dicts
+        self._alert_dedupe = set()
+        self.custom_rules = []
         self.mitre_hits = collections.defaultdict(lambda: {"count": 0, "pids": set(), "evidence": []})
 
         # Artifact diff accumulators
@@ -344,6 +380,18 @@ class NangaAnalyzer:
                     cands.append(full)
         return cands
 
+    @staticmethod
+    def _find_raw_jsonls(run_dir: str) -> list:
+        cands = []
+        if not os.path.isdir(run_dir):
+            return cands
+        for fn in sorted(os.listdir(run_dir)):
+            if fn.endswith("_raw.jsonl"):
+                full = os.path.join(run_dir, fn)
+                if os.path.isfile(full):
+                    cands.append(full)
+        return cands
+
     def _add_mitre(self, tech_id: str, pid: int, evidence: str):
         if tech_id not in MITRE_CATALOG:
             return
@@ -382,9 +430,156 @@ class NangaAnalyzer:
                 rule = a.get("rule", "")
                 mitre = ALERT_TO_MITRE.get(rule, "")
                 a["mitre"] = mitre
+                self._alert_dedupe.add((rule, safe_int(a.get("pid"), 0), safe_int(a.get("target_pid"), 0)))
                 self.alerts.append(a)
                 if mitre:
                     self._add_mitre(mitre, int(a.get("pid", 0)), f"{rule}: {a.get('detail', '')}")
+
+    def _emit_offline_alert(self, ts: int, severity: str, rule: str, mitre: str, pid: int, tpid: int, image: str, detail: str):
+        key = (rule, pid, tpid)
+        if key in self._alert_dedupe:
+            return
+        self._alert_dedupe.add(key)
+        self.alerts.append({
+            "timestamp": ts,
+            "severity": severity,
+            "rule": rule,
+            "mitre": mitre,
+            "pid": pid,
+            "target_pid": tpid,
+            "image": image,
+            "detail": detail[:260],
+        })
+        if mitre:
+            self._add_mitre(mitre, pid, f"{rule}: {detail[:180]}")
+
+    def _load_custom_rules(self):
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        candidates = [
+            os.path.join(self.run_dir, "rules.json"),
+            os.path.join(script_dir, "rules.json"),
+            os.path.join(script_dir, "..", "..", "..", "rules.json"),
+        ]
+        loaded = []
+        seen_ids = set()
+        for cp in candidates:
+            if not os.path.isfile(cp):
+                continue
+            try:
+                with open(cp, "r", encoding="utf-8", errors="replace") as f:
+                    arr = json.load(f)
+                if not isinstance(arr, list):
+                    continue
+                for r in arr:
+                    rid = str(r.get("id") or "")
+                    if not rid or rid in seen_ids:
+                        continue
+                    seen_ids.add(rid)
+                    loaded.append({
+                        "id": rid,
+                        "severity": str(r.get("severity") or "MEDIUM").upper(),
+                        "mitre": str(r.get("mitre") or ""),
+                        "category": str(r.get("category") or "").upper(),
+                        "event_re": re.compile(r["event_regex"]) if r.get("event_regex") else None,
+                        "payload_re": re.compile(r["payload_regex"]) if r.get("payload_regex") else None,
+                        "params_re": re.compile(r["params_regex"]) if r.get("params_regex") else None,
+                        "description": str(r.get("description") or rid),
+                    })
+            except Exception:
+                continue
+        self.custom_rules = loaded
+
+    def _eval_offline_and_custom_rules(self, ts: int, pid: int, tpid: int, img: str, timg: str, cat: str, ev: str, payload: str, params_json: str, written_text: str):
+        # Built-in offline behavioral checks (backfills detections even on older captures without alerts.jsonl)
+        if ev in ("NtTerminateProcess", "NtOpenProcess") and tpid > 4 and tpid != pid and timg:
+            low_t = timg.lower()
+            if any(tok in low_t for tok in SECURITY_PROC_TOKENS):
+                if ev == "NtTerminateProcess" or "TERMINATE" in params_json.upper() or "ALL_ACCESS" in params_json.upper():
+                    self._emit_offline_alert(ts, "CRITICAL", "AV_EDR_KILL_ATTEMPT", "T1562.001", pid, tpid, img,
+                        f"{ev} targeting security process {timg}({tpid})")
+        if ev in ("NtProtectVirtualMemory", "NtWriteVirtualMemory") and ("amsi.dll" in payload.lower() or "etweventwrite" in written_text.lower()):
+            self._emit_offline_alert(ts, "CRITICAL", "AMSI_ETW_TAMPERING", "T1562.001", pid, tpid, img,
+                f"Potential AMSI/ETW memory tampering via {ev} ({payload})")
+
+        # User-defined rules from rules.json
+        if not self.custom_rules:
+            return
+        cat_u = cat.upper()
+        hay_pl = payload if not written_text else f"{payload} {written_text}"
+        for rule in self.custom_rules:
+            if rule["category"] and rule["category"] != cat_u:
+                continue
+            if rule["event_re"] and not rule["event_re"].search(ev):
+                continue
+            if rule["payload_re"] and not rule["payload_re"].search(hay_pl):
+                continue
+            if rule["params_re"] and not rule["params_re"].search(params_json):
+                continue
+            detail = f"{rule['description']} ({ev}: {(payload or params_json)[:160]})"
+            self._emit_offline_alert(ts, rule["severity"], rule["id"], rule["mitre"], pid, tpid, img, detail)
+
+    def _correlate_indirect_spawns(self):
+        """Correlate indirect spawns (SCM/WMI/Task Scheduler/COM) from *_raw.jsonl within +/- 3s of target activity."""
+        if not self.raw_jsonl_paths or not self.processes:
+            return
+        target_pids = set(self.processes.keys())
+        root_pid = self._parse_root_pid() or (next(iter(sorted(target_pids)), 0))
+        if not root_pid:
+            return
+        # Determine capture time window of tracked processes (FILETIME 100ns ticks; 3s = 30_000_000)
+        ts_vals = [t for t in list(self.pid_first_ts.values()) + list(self.pid_last_ts.values()) if t > 10**16]
+        if not ts_vals:
+            return
+        win_start = min(ts_vals) - 10_000_000
+        win_end   = max(ts_vals) + 30_000_000
+
+        seen_indirect = set()
+        for rjp in self.raw_jsonl_paths:
+            if not os.path.isfile(rjp):
+                continue
+            try:
+                with open(rjp, "r", encoding="utf-8", errors="replace") as f:
+                    for line_no, line in enumerate(f, 1):
+                        if line_no > 400_000:
+                            break
+                        if '"ProcessCreate"' not in line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except Exception:
+                            continue
+                        if rec.get("event") != "ProcessCreate":
+                            continue
+                        host_pid = safe_int(rec.get("pid"), 0)
+                        child_pid = safe_int(rec.get("target_pid"), 0)
+                        host_img = str(rec.get("image") or "")
+                        child_img = str(rec.get("target_image") or "")
+                        ts = safe_int(rec.get("timestamp"), 0)
+                        if child_pid <= 4 or child_pid in target_pids or child_pid in seen_indirect:
+                            continue
+                        if host_img.lower() not in INDIRECT_SPAWN_HOSTS:
+                            continue
+                        if ts and (ts < win_start or ts > win_end):
+                            continue
+                        seen_indirect.add(child_pid)
+                        payload = str(rec.get("payload") or "")
+                        self.processes.setdefault(child_pid, {
+                            "pid": child_pid, "ppid": host_pid, "real_creator_pid": 0,
+                            "ppid_spoofed": False, "is_wow64": False,
+                            "image": child_img or f"pid_{child_pid}", "full_path": "",
+                            "cmdline": payload, "sha256": "", "signed_status": "UNKNOWN",
+                            "signer": "", "integrity": "Unknown", "privileges": [],
+                        })
+                        op_rec = {
+                            "line_no": line_no, "timestamp": ts, "pid": root_pid, "tid": 0,
+                            "target_pid": child_pid, "category": "PROCESS",
+                            "event": f"IndirectSpawn({host_img})", "status_name": "CORRELATED",
+                            "payload": payload[:280], "params": "", "returns": "",
+                            "written_preview": "", "bytes_len": 0, "dump_file": "", "has_data": False,
+                        }
+                        self._record_edge_op(self.proc_edges, (root_pid, child_pid, "indirect_spawn"), ts, f"via {host_img}", op_rec, False)
+            except Exception:
+                continue
 
     def _scan_dumped_files(self):
         if not os.path.isdir(self.run_dir):
@@ -838,6 +1033,9 @@ class NangaAnalyzer:
                         self._record_resource(pid, "network", payload or host, ts, ev, op_rec, has_data)
                     elif host and has_data:
                         self._record_resource(pid, "network", host, ts, ev, op_rec, has_data)
+
+                # --- Offline & custom rules.json evaluation ---
+                self._eval_offline_and_custom_rules(ts, pid, tpid, img, timg, cat, ev, payload, params_json, written_text)
 
                 # --- Process lifecycle ---
                 if cat == "PROCESS" and ev == "ProcessCreate":
@@ -1500,6 +1698,18 @@ class NangaAnalyzer:
             SELECT pid, ppid, image, signed_status, integrity, sha256, full_path, cmdline
             FROM processes WHERE signed_status != 'VALID' ORDER BY event_count DESC;
         """)
+        # External-content FTS5 index for sub-millisecond full-text search across payloads & metadata
+        try:
+            cur.executescript("""
+                CREATE VIRTUAL TABLE events_fts USING fts5(
+                    event, image, target_image, payload, params_json, returns_json,
+                    written_data_text, host, dump_file,
+                    content='events', content_rowid='line_no'
+                );
+                INSERT INTO events_fts(events_fts) VALUES('rebuild');
+            """)
+        except Exception as e:
+            print(f"[!] Warning: FTS5 index skipped ({e})")
         conn.commit()
         conn.close()
         self._db_conn = None
@@ -1753,9 +1963,11 @@ renderActive();
         db_path = os.path.join(self.run_dir, "session.db")
         self._load_processes_json()
         self._load_alerts_jsonl()
+        self._load_custom_rules()
         self._scan_dumped_files()
         self._init_sqlite_events(db_path)
         self._ingest_jsonl()
+        self._correlate_indirect_spawns()
         self._reconstruct_http_streams()
 
         score, verdict = self._compute_score()
@@ -1776,6 +1988,7 @@ renderActive();
         summary = {
             "run_dir": self.run_dir,
             "jsonl": self.jsonl_path,
+            "raw_jsonl": self.raw_jsonl_path,
             "risk_score": score,
             "verdict": verdict,
             "total_events": self.total_events,
@@ -1831,6 +2044,8 @@ renderActive();
         print(f"    Report : {html_path}")
         print(f"    SQLite : {db_path}")
         print(f"    Summary: {summary_path}")
+        if self.raw_jsonl_path:
+            print(f"    RawLog : {self.raw_jsonl_path}")
         print(f"    IOCs   : {iocs_path} (+ iocs.csv, iocs_stix.json)")
         return summary
 
@@ -1883,6 +2098,7 @@ def main():
     ap.add_argument("--sql", help="Execute a SQL query against <run_dir>/session.db")
     ap.add_argument("--json", action="store_true", help="Output --sql results as JSON")
     ap.add_argument("--pivots", action="store_true", help="Print executive analyst pivots")
+    ap.add_argument("--raw", action="store_true", help="Analyze unfiltered *_raw.jsonl instead of target-filtered JSONL")
     args = ap.parse_args()
 
     if args.sql:
@@ -1890,7 +2106,7 @@ def main():
     elif args.pivots:
         print_pivots(args.target)
     else:
-        NangaAnalyzer(args.target).run()
+        NangaAnalyzer(args.target, use_raw=args.raw).run()
 
 
 if __name__ == "__main__":

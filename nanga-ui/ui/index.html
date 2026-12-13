@@ -22,6 +22,7 @@
       <span class="pill" id="pill-ts"><span class="dot"></span>Test-Sign: ...</span>
       <span class="pill" id="pill-core"><span class="dot"></span>Core: ...</span>
       <span class="pill" id="pill-mini"><span class="dot"></span>Minifilter: ...</span>
+      <span class="pill" id="pill-ssdt" title="Live kernel SSDT hooks &amp; sensor flags"><span class="dot"></span>SSDT: ...</span>
       <span class="pill" id="pill-disk"><span class="dot"></span>Disk: ...</span>
     </div>
 
@@ -251,7 +252,11 @@
                 <button class="fpill" data-lfilter="child">Children</button>
                 <button class="fpill" data-lfilter="injected">Injected</button>
                 <button class="fpill" data-lfilter="interacted">Interacted</button>
+                <button class="fpill" id="btn-live-graph-toggle" title="Toggle Live SVG Process Graph">Graph View</button>
               </div>
+            </div>
+            <div class="live-graph-wrap hidden" id="live-graph-wrap">
+              <svg id="live-graph-svg" class="graph-svg" style="height:360px"></svg>
             </div>
             <div class="scroll-box tall-live" id="live-procs-box">
               <div class="empty-hint">Waiting for process events...</div>
@@ -268,6 +273,26 @@
             </div>
           </div>
         </div>
+
+        <div class="card" style="margin-top:12px">
+          <div class="card-head">
+            <div class="form-row compact">
+              <h3>Live Event Tail</h3>
+              <span class="count-badge" id="live-tail-count">0</span>
+            </div>
+            <div class="form-row compact">
+              <input type="text" id="live-tail-filter" class="input" placeholder="Filter live events..." style="width:200px" />
+              <button class="btn btn-xs" id="btn-live-tail-pause">Pause</button>
+              <button class="btn btn-xs" id="btn-live-tail-clear">Clear</button>
+            </div>
+          </div>
+          <div class="table-wrap" style="max-height:220px">
+            <table class="tbl tbl-compact">
+              <thead><tr><th>Time</th><th>PID</th><th>Image</th><th>Cat</th><th>Event</th><th>Target</th><th>Payload</th></tr></thead>
+              <tbody id="live-tail-body"><tr><td colspan="7" class="empty-hint">Waiting for live telemetry events...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
       </section>
 
       <!-- VIEW 3: SESSION EXPLORER -->
@@ -282,6 +307,8 @@
           </div>
           <div class="session-actions">
             <button class="btn btn-sm btn-primary" id="btn-open-report">Open Report</button>
+            <button class="btn btn-sm" id="btn-open-raw-jsonl" title="Open unfiltered *_raw.jsonl (all captured events)">Raw JSONL</button>
+            <button class="btn btn-sm" id="btn-replay-nbin" title="Extract unfiltered *_raw.jsonl from compressed .nbin archive">Replay .nbin</button>
             <button class="btn btn-sm" id="btn-open-wireshark">Wireshark</button>
             <button class="btn btn-sm" id="btn-open-folder">Folder</button>
             <button class="btn btn-sm" id="btn-reanalyze">Re-Analyze</button>
@@ -297,6 +324,8 @@
           <button class="tab" data-tab="network">Network &amp; HTTP</button>
           <button class="tab" data-tab="iocs">IOCs &amp; STIX</button>
           <button class="tab" data-tab="dumps">Forensic Dumps</button>
+          <button class="tab" data-tab="notes">Notes &amp; Bookmarks</button>
+          <button class="tab" data-tab="compare">Compare</button>
           <button class="tab" data-tab="sql">SQL Console</button>
         </div>
 
@@ -354,11 +383,21 @@
                 </div>
               </div>
               <div class="graph-toolbar-right">
+                <input type="text" id="gr-search" class="input" placeholder="Search graph nodes..." style="width:155px;padding:3px 7px;font-size:11px" />
+                <button class="btn btn-xs" id="gr-toggle-clusters" title="Expand or collapse resource clusters">Expand All</button>
+                <button class="btn btn-xs" id="gr-export-svg" title="Download graph as SVG">SVG</button>
+                <button class="btn btn-xs" id="gr-export-json" title="Download graph data as JSON">JSON</button>
                 <button class="btn btn-xs" id="gr-zoom-out" title="Zoom out">−</button>
                 <span class="mono muted" id="gr-zoom-label">100%</span>
                 <button class="btn btn-xs" id="gr-zoom-in" title="Zoom in">+</button>
                 <button class="btn btn-xs" id="gr-fit" title="Fit graph to view">Fit</button>
               </div>
+            </div>
+            <div class="scrubber-bar" id="gr-scrubber-bar">
+              <button class="btn btn-xs" id="gr-play" title="Play/Pause chronological timeline playback">▶ Play</button>
+              <span class="muted mono" style="font-size:10.5px">Timeline:</span>
+              <input type="range" id="gr-scrubber" min="0" max="100" value="100" class="scrubber-range" />
+              <span class="mono muted" id="gr-scrubber-label" style="font-size:10.5px;min-width:130px;text-align:right">100% (All)</span>
             </div>
             <div class="graph-split">
               <div class="graph-viewport" id="graph-viewport">
@@ -430,6 +469,7 @@
               <label class="chk-inline"><input type="checkbox" id="tl-data-only" /> Has Data/Dump</label>
               <label class="chk-inline"><input type="checkbox" id="tl-evasion" /> Evasion</label>
               <label class="chk-inline"><input type="checkbox" id="tl-remote" /> Remote</label>
+              <label class="chk-inline" id="tl-raw-wrap" title="Browse unfiltered *_raw.jsonl containing all captured events across every process"><input type="checkbox" id="tl-use-raw" /> Raw (All Captured)</label>
               <button class="btn btn-sm btn-primary" id="tl-apply">Filter</button>
               <button class="btn btn-sm" id="tl-reset" title="Clear timeline filters">Reset</button>
             </div>
@@ -518,6 +558,44 @@
                 </div>
               </div>
               <pre class="code-box tall" id="dump-viewer-body">Select a dumped .bin file on the left to inspect its hex bytes and extracted strings.</pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: NOTES & BOOKMARKS -->
+        <div class="tab-panel hidden" id="tab-notes">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h3>Analyst Session Notes</h3>
+                <button class="btn btn-xs btn-primary" id="btn-save-notes">Save Notes</button>
+              </div>
+              <textarea id="notes-session-text" class="sql-textarea" rows="10" placeholder="Write triage findings, malware family notes, C2 analysis, remediation steps... (saved to notes.json)"></textarea>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h3>Bookmarked Events, Processes &amp; IOCs</h3>
+                <span class="count-badge" id="notes-bm-count">0</span>
+              </div>
+              <div class="scroll-box tall-live" id="notes-bm-list">
+                <div class="empty-hint">Click ★ Bookmark on any event or process to pin key evidence here.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: COMPARE SESSIONS -->
+        <div class="tab-panel hidden" id="tab-compare">
+          <div class="card">
+            <div class="card-head">
+              <h3>Compare Current Session Against Another Run</h3>
+              <div class="form-row compact">
+                <select id="cmp-target-select" class="select-sm" style="min-width:260px"></select>
+                <button class="btn btn-sm btn-primary" id="btn-run-compare">Compare Runs</button>
+              </div>
+            </div>
+            <div id="cmp-results">
+              <div class="empty-hint">Select another session above and click Compare Runs to view side-by-side diffs of processes, files, registry keys, network IOCs, MITRE hits, and alerts.</div>
             </div>
           </div>
         </div>

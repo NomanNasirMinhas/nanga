@@ -315,6 +315,9 @@ impl CaptureManager {
                                 "relation" => {
                                     let _ = app.emit("nanga://relation", &val);
                                 }
+                                "event" => {
+                                    let _ = app.emit("nanga://event", &val);
+                                }
                                 "phase" => {
                                     let ph = val
                                         .get("phase")

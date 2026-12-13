@@ -1,0 +1,92 @@
+[
+  {
+    "id": "CUSTOM_POWERSHELL_ENCODED",
+    "severity": "HIGH",
+    "mitre": "T1059.001",
+    "category": "PROCESS",
+    "event_regex": "^ProcessCreate$",
+    "payload_regex": "(?i)(powershell|pwsh).*(-e(nc|ncodedcommand)?\\s|frombase64string|downloadstring|invoke-expression|\\biex\\b|-w\\s+hidden)",
+    "description": "Obfuscated, hidden, or download-cradle PowerShell command"
+  },
+  {
+    "id": "CUSTOM_LOLBIN_DOWNLOAD",
+    "severity": "HIGH",
+    "mitre": "T1218",
+    "category": "PROCESS",
+    "event_regex": "^ProcessCreate$",
+    "payload_regex": "(?i)(certutil.*(-urlcache|-split|-decode)|bitsadmin.*/transfer|curl\\.exe.*(-o|--output)|mshta\\s+http|regsvr32.*/i:http)",
+    "description": "Living-off-the-land binary (LOLBin) download or remote proxy execution"
+  },
+  {
+    "id": "CUSTOM_SHADOW_COPY_DELETE",
+    "severity": "CRITICAL",
+    "mitre": "T1490",
+    "category": "PROCESS",
+    "event_regex": "^ProcessCreate$",
+    "payload_regex": "(?i)(vssadmin.*delete.*shadow|wmic.*shadowcopy.*delete|bcdedit.*recoveryenabled.*no|wbadmin.*delete.*catalog)",
+    "description": "Shadow copy or Windows recovery catalog deletion (ransomware indicator)"
+  },
+  {
+    "id": "CUSTOM_SERVICE_STOP_DISABLE",
+    "severity": "HIGH",
+    "mitre": "T1489",
+    "category": "PROCESS",
+    "event_regex": "^ProcessCreate$",
+    "payload_regex": "(?i)(sc(\\.exe)?\\s+(stop|delete|config.*disabled)|net(\\.exe)?\\s+stop\\s+)",
+    "description": "Service termination or disable command"
+  },
+  {
+    "id": "CUSTOM_SCHTASK_OR_WMI_EXEC",
+    "severity": "HIGH",
+    "mitre": "T1053.005",
+    "category": "PROCESS",
+    "event_regex": "^ProcessCreate$",
+    "payload_regex": "(?i)(schtasks.*(/create|-create)|wmic.*process\\s+call\\s+create)",
+    "description": "Scheduled task creation or WMI remote/indirect process execution"
+  },
+  {
+    "id": "CUSTOM_DEFENDER_EXCLUSION",
+    "severity": "CRITICAL",
+    "mitre": "T1562.001",
+    "category": "REGISTRY",
+    "event_regex": "SetValue",
+    "payload_regex": "(?i)\\\\Windows Defender\\\\(Exclusions|Real-Time Protection|DisableAntiSpyware)",
+    "description": "Windows Defender tampering or exclusion registry modification"
+  },
+  {
+    "id": "CUSTOM_CREDENTIAL_DUMP_STORE",
+    "severity": "CRITICAL",
+    "mitre": "T1003.002",
+    "category": "FILE_SYSTEM",
+    "event_regex": "^Nt(Create|Open|Read)File$",
+    "payload_regex": "(?i)(\\\\System32\\\\config\\\\(SAM|SECURITY)$|\\\\NTDS\\\\ntds\\.dit$)",
+    "description": "Direct file access to SAM/SECURITY registry hive or Active Directory NTDS.dit"
+  },
+  {
+    "id": "CUSTOM_STARTUP_FOLDER_DROP",
+    "severity": "HIGH",
+    "mitre": "T1547.001",
+    "category": "FILE_SYSTEM",
+    "event_regex": "^Nt(Create|Write)File$",
+    "payload_regex": "(?i)\\\\Start Menu\\\\Programs\\\\Startup\\\\.+\\.(exe|dll|lnk|bat|vbs|ps1|js)$",
+    "description": "Executable or script dropped into Windows Startup folder"
+  },
+  {
+    "id": "CUSTOM_TASKKILL_SECURITY",
+    "severity": "CRITICAL",
+    "mitre": "T1562.001",
+    "category": "PROCESS",
+    "event_regex": "^ProcessCreate$",
+    "payload_regex": "(?i)taskkill.*(/f|/im).*(defender|msmpeng|crowdstrike|falcon|sentinel|carbon|sophos|sysmon|edr|avp|ekrn)",
+    "description": "Command-line kill attempt against security/AV/EDR process"
+  },
+  {
+    "id": "CUSTOM_SUSPICIOUS_PIPE_C2",
+    "severity": "HIGH",
+    "mitre": "T1071",
+    "category": "KERNEL",
+    "event_regex": "^NtCreateNamedPipeFile$",
+    "payload_regex": "(?i)(msagent_|MSSE-|postex_|status_|DserNamePipe|gruntsvc|cobalt)",
+    "description": "Known C2 framework named pipe pattern"
+  }
+]

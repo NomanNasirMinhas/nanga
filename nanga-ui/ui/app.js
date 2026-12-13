@@ -14,6 +14,9 @@ const state = {
   drvsCache: [],
   epsHistory: [],
   liveAlerts: [],
+  liveEvents: [],
+  liveTailPaused: false,
+  liveGraphMode: false,
   liveProcsMap: new Map(), // pid -> { pid, ppid, image, cmdline, role, roles:Set, status, startedAt, exitedAt, ppidSpoofed, realPpid, relsIn:[], relsOut:[] }
   liveProcFilter: "all",
   excludedPids: new Set(),
@@ -23,8 +26,14 @@ const state = {
   graphInspTab: "overview", // 'overview' | 'ops'
   graphInspCat: "ALL",
   graphInspDataOnly: false,
+  graphExpandedClusters: new Set(), // `${pid}:${kind}`
+  graphExpandAll: false,
+  graphSearch: "",
+  graphScrubPct: 100,
+  graphPlayTimer: null,
   graphTransform: { x: 24, y: 24, scale: 1 },
   graphBounds: { w: 800, h: 400 },
+  currentNotes: { session_note: "", bookmarks: [] },
   tlOffset: 0,
   tlLimit: 100,
   tlTotal: 0,
@@ -99,6 +108,7 @@ function shortApi(api) {
 function roleBadgeHtml(role) {
   if (role === "root") return `<span class="tag tag-indigo">ROOT TARGET</span>`;
   if (role === "child") return `<span class="tag tag-cyan">CHILD</span>`;
+  if (role === "indirect_spawn") return `<span class="tag tag-pink">INDIRECT SPAWN</span>`;
   if (role === "injected") return `<span class="tag tag-red">INJECTED</span>`;
   if (role === "interacted") return `<span class="tag tag-amber">INTERACTED</span>`;
   if (role === "file") return `<span class="tag tag-green">FILE</span>`;
@@ -217,6 +227,7 @@ function renderFullEventInspector(container, row, opts = {}) {
           ${row.pid ? `<button class="btn btn-xs" id="${uid}-graph">Show PID ${row.pid} in Graph</button>` : ""}
           ${row.pid ? `<button class="btn btn-xs btn-danger" id="${uid}-excl">Exclude PID ${row.pid}</button>` : ""}
           ${dumpBase ? `<button class="btn btn-xs btn-primary" id="${uid}-dump">Inspect Dump (${esc(dumpBase)})</button>` : ""}
+          <button class="btn btn-xs" id="${uid}-bm">★ Bookmark</button>
           <button class="btn btn-xs" id="${uid}-copy">Copy Raw JSONL</button>
         </div>`}
       </div>
@@ -288,6 +299,16 @@ function renderFullEventInspector(container, row, opts = {}) {
   bindClick(`${uid}-copy`, () => {
     navigator.clipboard.writeText(row.raw_json || JSON.stringify(row));
     toast("Copied raw JSONL record.");
+  });
+  bindClick(`${uid}-bm`, () => {
+    addBookmark({
+      kind: "event",
+      ref_id: String(row.line_no),
+      pid: row.pid || 0,
+      title: `#${row.line_no} ${row.event} (${row.image || "pid_" + row.pid})`,
+      tag: row.category || "EVENT",
+      note: (row.written_data_text || row.payload || row.params_json || "").slice(0, 180),
+    });
   });
   bindClick(`${uid}-copy-hex`, () => {
     navigator.clipboard.writeText(rawHex);
@@ -369,6 +390,23 @@ async function refreshHealth() {
     setPill("pill-ts", h.testsigning ? "Test-Sign: ON" : "Test-Sign: OFF", h.testsigning ? "ok" : "warn");
     setPill("pill-core", `Core: ${h.core_driver}`, h.core_driver === "RUNNING" ? "ok" : h.core_driver === "STOPPED" ? "warn" : "err");
     setPill("pill-mini", `Minifilter: ${h.minifilter}`, h.minifilter === "RUNNING" ? "ok" : h.minifilter === "STOPPED" ? "warn" : "err");
+    if (h.core_driver === "RUNNING") {
+      const ssdtEl = $("pill-ssdt");
+      if (h.wire_version >= 3 && h.expected_ssdt_hooks > 0) {
+        const ok = h.active_ssdt_hooks > 0;
+        setPill("pill-ssdt", `SSDT: ${h.active_ssdt_hooks}/${h.expected_ssdt_hooks}`, ok ? "ok" : "err");
+        const fl = h.driver_health_flags || 0;
+        ssdtEl.title = `Wire v${h.wire_version} | SSDT: ${h.active_ssdt_hooks}/${h.expected_ssdt_hooks} | WFP:${(fl & 16) ? "OK" : "OFF"} | Reg:${(fl & 2) ? "OK" : "OFF"} | Proc:${(fl & 4) ? "OK" : "OFF"} | Mini:${(fl & 32) ? "OK" : "OFF"} | WoW64 Agent:${h.agent32_found ? "OK" : "NO"}`;
+      } else {
+        setPill("pill-ssdt", h.wire_version ? `Wire v${h.wire_version}` : "SSDT: N/A", "warn");
+        ssdtEl.title = "Rebuild & reload drivers for Wire v3 live SSDT health reporting";
+      }
+    } else {
+      setPill("pill-ssdt", h.ssns_configured ? "SSDT: Ready" : "SSDT: Unsynced", h.ssns_configured ? "warn" : "err");
+      $("pill-ssdt").title = h.ssns_configured
+        ? "SSNs synced for current Windows build (drivers stopped)"
+        : "SSNs will auto-sync when you click Start Drivers";
+    }
     setPill("pill-disk", `Disk: ${h.free_disk_gb} GB`, h.free_disk_gb > 5 ? "ok" : "warn");
     updateDriverAndLaunchControls();
   } catch (e) {
@@ -592,9 +630,12 @@ async function launchCapture() {
   try {
     state.epsHistory = [];
     state.liveAlerts = [];
+    state.liveEvents = [];
+    state.liveTailPaused = false;
+    if ($("btn-live-tail-pause")) $("btn-live-tail-pause").textContent = "Pause";
     state.liveProcsMap = new Map();
     state.liveProcFilter = "all";
-    document.querySelectorAll("#live-proc-filters .fpill").forEach((b) => b.classList.toggle("active", b.dataset.lfilter === "all"));
+    document.querySelectorAll("#live-proc-filters .fpill[data-lfilter]").forEach((b) => b.classList.toggle("active", b.dataset.lfilter === "all"));
     state.captureStartedAt = Date.now();
     renderLiveWidgets();
     await invoke("start_capture", { config });
@@ -800,6 +841,87 @@ function renderLiveWidgets() {
         `;
       }).join("")
     : `<div class="empty-hint">${allProcs.length ? "No processes match the selected filter." : "Waiting for process events..."}</div>`;
+
+  if (state.liveGraphMode) renderLiveGraph();
+  renderLiveEventTail();
+}
+
+function renderLiveGraph() {
+  const svg = $("live-graph-svg");
+  if (!svg) return;
+  const ordered = buildOrderedLiveProcs();
+  if (!ordered.length) {
+    svg.innerHTML = `<text x="20" y="30" fill="#64748b" font-size="12">Waiting for live processes...</text>`;
+    return;
+  }
+  const NW = 195, NH = 56, CG = 70, RG = 16;
+  const pos = new Map();
+  let y = 16;
+  for (const { proc: p, depth } of ordered) {
+    pos.set(p.pid, { x: 16 + Math.min(depth, 4) * (NW + CG), y });
+    y += NH + RG;
+  }
+  let maxX = 460;
+  for (const pt of pos.values()) if (pt.x + NW + 24 > maxX) maxX = pt.x + NW + 24;
+  svg.setAttribute("viewBox", `0 0 ${maxX} ${Math.max(200, y + 16)}`);
+
+  const edges = [];
+  for (const { proc: p } of ordered) {
+    const pp = p.ppidSpoofed && p.realPpid ? p.realPpid : p.ppid;
+    if (pp && pos.has(pp) && pos.has(p.pid) && pp !== p.pid) {
+      edges.push({ s: pp, d: p.pid, col: "#38bdf8", dash: "" });
+    }
+    for (const r of p.relsOut || []) {
+      if (pos.has(r.toPid)) {
+        edges.push({ s: p.pid, d: r.toPid, col: r.kind === "injected" ? "#ef4444" : "#f59e0b", dash: 'stroke-dasharray="5 3"' });
+      }
+    }
+  }
+  const edgeSvg = edges.map((e) => {
+    const p1 = pos.get(e.s), p2 = pos.get(e.d);
+    const x1 = p1.x + NW, y1 = p1.y + NH / 2, x2 = p2.x, y2 = p2.y + NH / 2;
+    const dx = Math.max(30, Math.abs(x2 - x1) * 0.45);
+    return `<path d="M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}" fill="none" stroke="${e.col}" stroke-width="1.8" ${e.dash} opacity="0.85" />`;
+  }).join("");
+  const roleCol = { root: "#6366f1", child: "#38bdf8", injected: "#ef4444", interacted: "#f59e0b" };
+  const nodeSvg = ordered.map(({ proc: p }) => {
+    const pt = pos.get(p.pid);
+    const r = primaryLiveRole(p);
+    const col = roleCol[r] || "#64748b";
+    const dot = p.status === "running" ? "#10b981" : "#64748b";
+    const nm = p.image.length > 20 ? p.image.slice(0, 19) + "…" : p.image;
+    return `<g transform="translate(${pt.x}, ${pt.y})">
+      <rect width="${NW}" height="${NH}" rx="6" fill="#111a2e" stroke="${col}" stroke-width="1.2" opacity="${p.status === "running" ? "1" : "0.62"}" />
+      <rect width="4" height="${NH}" rx="2" fill="${col}" />
+      <circle cx="${NW - 12}" cy="14" r="3.8" fill="${dot}" />
+      <text x="12" y="19" fill="#f1f5f9" font-size="11.5" font-weight="700" font-family="Segoe UI, sans-serif">${esc(nm)}</text>
+      <text x="12" y="34" fill="#94a3b8" font-size="9.5" font-family="Cascadia Code, monospace">PID ${p.pid} · ${r.toUpperCase()}</text>
+      <text x="12" y="47" fill="${dot}" font-size="9" font-family="Cascadia Code, monospace">${p.status.toUpperCase()}</text>
+    </g>`;
+  }).join("");
+  svg.innerHTML = `${edgeSvg}${nodeSvg}`;
+}
+
+function renderLiveEventTail() {
+  const body = $("live-tail-body");
+  if (!body) return;
+  $("live-tail-count").textContent = String(state.liveEvents.length);
+  const q = ($("live-tail-filter")?.value || "").trim().toLowerCase();
+  const list = state.liveEvents
+    .filter((ev) => !q || `${ev.pid} ${ev.image} ${ev.category} ${ev.event} ${ev.target_image} ${ev.payload}`.toLowerCase().includes(q))
+    .slice(-120)
+    .reverse();
+  body.innerHTML = list.length
+    ? list.map((ev) => `<tr>
+        <td class="mono muted">${esc(fmtEventTs(ev.timestamp))}</td>
+        <td class="mono">${ev.pid}</td>
+        <td>${esc(ev.image)}</td>
+        <td class="mono muted">${esc(ev.category)}</td>
+        <td class="mono"><strong>${esc(ev.event)}</strong>${ev.has_data ? ' <span class="tag tag-purple">DATA</span>' : ""}</td>
+        <td class="mono">${ev.target_pid ? `${esc(ev.target_image)}(${ev.target_pid})` : ""}</td>
+        <td class="mono muted">${esc((ev.payload || "").slice(0, 110))}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="7" class="empty-hint">${state.liveEvents.length ? "No live events match filter." : "Waiting for live telemetry events..."}</td></tr>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -986,6 +1108,18 @@ async function openSession(runDir) {
     state.graphInspTab = "overview";
     state.graphInspCat = "ALL";
     state.graphInspDataOnly = false;
+    state.graphExpandedClusters = new Set();
+    state.graphExpandAll = false;
+    state.graphSearch = "";
+    state.graphScrubPct = 100;
+    if (state.graphPlayTimer) { clearInterval(state.graphPlayTimer); state.graphPlayTimer = null; }
+    if ($("gr-search")) $("gr-search").value = "";
+    if ($("gr-scrubber")) $("gr-scrubber").value = "100";
+    if ($("gr-play")) $("gr-play").textContent = "▶ Play";
+    if ($("gr-toggle-clusters")) $("gr-toggle-clusters").textContent = "Expand All";
+    state.currentNotes = bundle.notes && typeof bundle.notes === "object"
+      ? { session_note: bundle.notes.session_note || "", bookmarks: Array.isArray(bundle.notes.bookmarks) ? bundle.notes.bookmarks : [] }
+      : { session_note: "", bookmarks: [] };
     state.currentDump = null;
     state.tlOffset = 0;
     clearTimelineScope();
@@ -995,6 +1129,7 @@ async function openSession(runDir) {
     $("tl-data-only").checked = false;
     $("tl-evasion").checked = false;
     $("tl-remote").checked = false;
+    $("tl-use-raw").checked = false;
     $("dump-viewer-title").textContent = "Hex & Strings Inspector";
     $("dump-viewer-body").textContent = "Select a dumped .bin file on the left to inspect its hex bytes and extracted strings.";
     renderSessionList();
@@ -1030,6 +1165,13 @@ function renderSessionExplorer(b) {
   $("sess-meta").textContent = b.run_dir;
 
   $("btn-open-report").disabled = !b.has_report;
+  $("btn-open-raw-jsonl").disabled = !(b.has_raw_jsonl || b.jsonl_path);
+  $("btn-open-raw-jsonl").title = b.has_raw_jsonl
+    ? `Open unfiltered raw JSONL (${b.raw_jsonl_path})`
+    : (b.jsonl_path ? `Open session JSONL (${b.jsonl_path})` : "No JSONL log found");
+  if ($("btn-replay-nbin")) $("btn-replay-nbin").disabled = !b.has_nbin;
+  $("tl-use-raw").disabled = !b.has_raw_jsonl;
+  $("tl-raw-wrap").style.opacity = b.has_raw_jsonl ? "1" : "0.45";
   $("btn-open-wireshark").disabled = !b.has_pcap;
   $("btn-open-stix").disabled = !b.has_stix;
 
@@ -1042,6 +1184,8 @@ function renderSessionExplorer(b) {
   renderNetworkTab(b.iocs || {}, b.http_streams || []);
   renderIocsTab(b.iocs || {});
   renderDumpsTab(b.dumps || []);
+  renderNotesTab();
+  renderCompareTab();
 }
 
 function renderOverviewTab() {
@@ -1146,7 +1290,39 @@ function renderProcessGraph() {
   const showDriver = $("gr-show-driver").checked;
   const hideExcluded = $("gr-hide-excluded").checked;
 
-  const nodes = (g.nodes || []).filter((n) => !(hideExcluded && state.excludedPids.has(n.pid)));
+  // Timeline Scrubber bounds
+  let minTs = Infinity, maxTs = 0;
+  for (const n of g.nodes || []) {
+    if (n.first_ts && n.first_ts > 0) {
+      if (n.first_ts < minTs) minTs = n.first_ts;
+      if (n.first_ts > maxTs) maxTs = n.first_ts;
+    }
+    if (n.last_ts && n.last_ts > maxTs) maxTs = n.last_ts;
+  }
+  for (const e of [...(g.edges || []), ...(g.resource_edges || [])]) {
+    if (e.first_ts && e.first_ts > 0) {
+      if (e.first_ts < minTs) minTs = e.first_ts;
+      if (e.first_ts > maxTs) maxTs = e.first_ts;
+    }
+    if (e.last_ts && e.last_ts > maxTs) maxTs = e.last_ts;
+  }
+  const hasTimeWindow = Number.isFinite(minTs) && maxTs > minTs;
+  const scrubPct = Math.max(0, Math.min(100, Number(state.graphScrubPct ?? 100)));
+  const cutoffTs = (hasTimeWindow && scrubPct < 100)
+    ? minTs + ((maxTs - minTs) * scrubPct) / 100
+    : 0;
+  const scrubLbl = $("gr-scrubber-label");
+  if (scrubLbl) {
+    scrubLbl.textContent = cutoffTs
+      ? `${scrubPct}% (≤ ${fmtEventTs(cutoffTs)})`
+      : "100% (All)";
+  }
+
+  const nodes = (g.nodes || []).filter((n) => {
+    if (hideExcluded && state.excludedPids.has(n.pid)) return false;
+    if (cutoffTs && n.first_ts && n.first_ts > cutoffTs && n.pid !== g.root_pid) return false;
+    return true;
+  });
   const nodeMap = new Map(nodes.map((n) => [n.pid, n]));
 
   const statsEl = $("gr-stats");
@@ -1154,7 +1330,7 @@ function renderProcessGraph() {
     const rCnt = (g.resource_nodes || []).length;
     const pCnt = g.payload_events || 0;
     const src = g.source ? ` · src: ${g.source}` : "";
-    statsEl.textContent = `${nodes.length} procs · ${(g.edges || []).length} proc edges · ${rCnt} resources · ${pCnt.toLocaleString()} data payloads${src} — Click any node or edge for op-by-op events`;
+    statsEl.textContent = `${nodes.length} procs · ${(g.edges || []).length} proc edges · ${rCnt} resources · ${pCnt.toLocaleString()} data payloads${src} — Click any node, cluster, or edge`;
   }
 
   if (!nodes.length) {
@@ -1166,13 +1342,14 @@ function renderProcessGraph() {
 
   const visibleEdges = (g.edges || []).filter((e) => {
     if (!nodeMap.has(e.src) || !nodeMap.has(e.dst)) return false;
-    if (e.kind === "child" && !showChild) return false;
+    if (cutoffTs && e.first_ts && e.first_ts > cutoffTs) return false;
+    if ((e.kind === "child" || e.kind === "indirect_spawn") && !showChild) return false;
     if (e.kind === "injected" && !showInjected) return false;
     if (e.kind === "interacted" && !showInteracted) return false;
     return true;
   });
 
-  // Resource edges & nodes filtered by layer checkboxes + visible processes
+  // Resource edges & nodes filtered by layer checkboxes + visible processes + scrubber
   const resKindAllowed = (k) =>
     (k === "file" && showFile) ||
     (k === "registry" && showRegistry) ||
@@ -1180,19 +1357,73 @@ function renderProcessGraph() {
     (k === "driver" && showDriver);
 
   const resNodeById = new Map((g.resource_nodes || []).map((r) => [r.id, r]));
-  const visibleResEdges = (g.resource_edges || []).filter((e) => {
+  const rawVisibleResEdges = (g.resource_edges || []).filter((e) => {
     if (!nodeMap.has(e.src) || !resNodeById.has(e.dst_resource)) return false;
     if (hideExcluded && state.excludedPids.has(e.src)) return false;
+    if (cutoffTs && e.first_ts && e.first_ts > cutoffTs) return false;
     return resKindAllowed(e.kind);
   });
-  const activeResIds = new Set(visibleResEdges.map((e) => e.dst_resource));
-  const visibleResNodes = (g.resource_nodes || []).filter((r) => activeResIds.has(r.id));
 
-  // Build parent-child hierarchy for left-to-right tree layout
+  // Smart Collapsible Resource Clustering: group (src, kind) when >= 2 and not expanded
+  const resGroups = new Map();
+  for (const e of rawVisibleResEdges) {
+    const ck = `${e.src}:${e.kind}`;
+    if (!resGroups.has(ck)) resGroups.set(ck, []);
+    resGroups.get(ck).push(e);
+  }
+  const visibleResEdges = [];
+  const visibleResNodesMap = new Map();
+  for (const [ck, list] of resGroups.entries()) {
+    const shouldCollapse = !state.graphExpandAll && !state.graphExpandedClusters.has(ck) && list.length >= 2;
+    if (shouldCollapse) {
+      const sample = list[0];
+      const cid = `cluster:${ck}`;
+      const sumCnt = list.reduce((a, x) => a + (x.count || 0), 0);
+      const sumPay = list.reduce((a, x) => a + (x.payload_count || 0), 0);
+      const kindPlural = sample.kind === "registry" ? "registry keys" : `${sample.kind}s`;
+      visibleResNodesMap.set(cid, {
+        id: cid,
+        kind: sample.kind,
+        label: `+ ${list.length} ${kindPlural} (expand)`,
+        full: `${list.length} clustered ${kindPlural} for PID ${sample.src}`,
+        count: sumCnt,
+        payload_count: sumPay,
+        pids: [sample.src],
+        isCluster: true,
+        clusterKey: ck,
+        memberCount: list.length,
+      });
+      visibleResEdges.push({
+        src: sample.src,
+        dst_resource: cid,
+        kind: sample.kind,
+        count: sumCnt,
+        payload_count: sumPay,
+        isCluster: true,
+        clusterKey: ck,
+      });
+    } else {
+      for (const e of list) {
+        visibleResEdges.push(e);
+        const rn = resNodeById.get(e.dst_resource);
+        if (rn && !visibleResNodesMap.has(rn.id)) visibleResNodesMap.set(rn.id, rn);
+      }
+    }
+  }
+  const visibleResNodes = Array.from(visibleResNodesMap.values());
+
+  // Build parent-child hierarchy for left-to-right tree layout (direct child + indirect_spawn fallback)
   const childAdj = new Map();
   const hasParent = new Set();
-  for (const e of g.edges || []) {
+  for (const e of visibleEdges) {
     if (e.kind === "child" && nodeMap.has(e.src) && nodeMap.has(e.dst)) {
+      if (!childAdj.has(e.src)) childAdj.set(e.src, []);
+      childAdj.get(e.src).push(e.dst);
+      hasParent.add(e.dst);
+    }
+  }
+  for (const e of visibleEdges) {
+    if (e.kind === "indirect_spawn" && nodeMap.has(e.src) && nodeMap.has(e.dst) && !hasParent.has(e.dst)) {
       if (!childAdj.has(e.src)) childAdj.set(e.src, []);
       childAdj.get(e.src).push(e.dst);
       hasParent.add(e.dst);
@@ -1301,6 +1532,21 @@ function renderProcessGraph() {
   }
   state.graphBounds = { w: maxX, h: maxY };
 
+  // Graph search match set
+  const sq = (state.graphSearch || "").trim().toLowerCase();
+  const searchPids = new Set();
+  const searchRes = new Set();
+  if (sq) {
+    for (const n of nodes) {
+      const hay = `${n.pid} ${n.ppid || ""} ${n.image || ""} ${n.cmdline || ""} ${n.signer || ""} ${(n.roles || []).join(" ")}`.toLowerCase();
+      if (hay.includes(sq)) searchPids.add(n.pid);
+    }
+    for (const rn of visibleResNodes) {
+      const hay = `${rn.kind} ${rn.label} ${rn.full}`.toLowerCase();
+      if (hay.includes(sq)) searchRes.add(rn.id);
+    }
+  }
+
   const sel = state.graphSelection;
   const selPid = sel?.type === "process" ? sel.pid : null;
   const selResId = sel?.type === "resource" ? sel.id : null;
@@ -1332,6 +1578,7 @@ function renderProcessGraph() {
 
   const edgeColor = {
     child: "#38bdf8",
+    indirect_spawn: "#ec4899",
     injected: "#ef4444",
     interacted: "#f59e0b",
     file: "#10b981",
@@ -1339,7 +1586,7 @@ function renderProcessGraph() {
     network: "#60a5fa",
     driver: "#fb923c",
   };
-  const roleStripe = { root: "#6366f1", child: "#38bdf8", injected: "#ef4444", interacted: "#f59e0b", other: "#64748b" };
+  const roleStripe = { root: "#6366f1", child: "#38bdf8", indirect_spawn: "#ec4899", injected: "#ef4444", interacted: "#f59e0b", other: "#64748b" };
 
   // Build Process-to-Process SVG edges (clickable!)
   const procEdgesSvg = visibleEdges.map((e, idx) => {
@@ -1349,7 +1596,7 @@ function renderProcessGraph() {
     const ek = `p:${e.src}:${e.dst}:${e.kind}`;
     const isExactSel = selEdgeKey === ek;
     const isHi = isExactSel || (selPid && (e.src === selPid || e.dst === selPid));
-    const isDim = hasSel && !isHi;
+    const isDim = (hasSel && !isHi) || (sq && !searchPids.has(e.src) && !searchPids.has(e.dst));
     const x1 = p1.x + NODE_W;
     const y1 = p1.y + NODE_H / 2 + (e.kind === "injected" ? -8 : e.kind === "interacted" ? 8 : 0);
     const x2 = p2.x;
@@ -1368,11 +1615,19 @@ function renderProcessGraph() {
       ly = (y1 + y2) / 2;
     }
 
-    const dash = e.kind === "injected" ? `stroke-dasharray="6 3"` : e.kind === "interacted" ? `stroke-dasharray="2 3"` : "";
-    const strokeW = e.kind === "injected" ? 2.3 : e.kind === "child" ? 2 : 1.7;
+    const dash = e.kind === "injected"
+      ? `stroke-dasharray="6 3"`
+      : e.kind === "indirect_spawn"
+        ? `stroke-dasharray="5 3"`
+        : e.kind === "interacted"
+          ? `stroke-dasharray="2 3"`
+          : "";
+    const strokeW = e.kind === "injected" ? 2.3 : (e.kind === "child" || e.kind === "indirect_spawn") ? 2 : 1.7;
     const labelText = e.kind === "child"
       ? (e.spoofed ? "SPOOFED SPAWN" : (e.count > 1 ? `SPAWN ×${e.count}` : "SPAWN"))
-      : `${(e.apis || []).slice(0, 2).map(shortApi).join("+")}${e.count > 1 ? ` ×${e.count}` : ""}`;
+      : e.kind === "indirect_spawn"
+        ? (e.reason ? String(e.reason).slice(0, 22) : "INDIRECT SPAWN")
+        : `${(e.apis || []).slice(0, 2).map(shortApi).join("+")}${e.count > 1 ? ` ×${e.count}` : ""}`;
     const col = edgeColor[e.kind] || "#64748b";
 
     return `
@@ -1402,7 +1657,7 @@ function renderProcessGraph() {
     const ek = `r:${e.src}:${e.dst_resource}:${e.kind}`;
     const isExactSel = selEdgeKey === ek;
     const isHi = isExactSel || (selPid && e.src === selPid) || (selResId && e.dst_resource === selResId);
-    const isDim = hasSel && !isHi;
+    const isDim = (hasSel && !isHi) || (sq && !searchPids.has(e.src) && !searchRes.has(e.dst_resource));
     const x1 = p1.x + NODE_W;
     const y1 = p1.y + NODE_H / 2;
     const x2 = p2.x;
@@ -1411,8 +1666,9 @@ function renderProcessGraph() {
     const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
     const col = edgeColor[e.kind] || "#64748b";
     const dash = (e.kind === "registry" || e.kind === "driver") ? `stroke-dasharray="4 3"` : "";
+    const attr = e.isCluster ? `data-cluster-key="${esc(e.clusterKey)}"` : `data-res-edge-idx="${idx}"`;
     return `
-      <g class="g-edge-group" data-res-edge-idx="${idx}">
+      <g class="g-edge-group" ${attr}>
         <path class="g-edge-hit" d="${d}" />
         <path class="g-edge ${isDim ? "dimmed" : ""} ${isHi ? "hi" : ""} ${isExactSel ? "selected" : ""}"
               d="${d}" stroke="${col}" stroke-width="${e.payload_count ? 2 : 1.35}"
@@ -1426,7 +1682,8 @@ function renderProcessGraph() {
     const p = pos.get(n.pid);
     if (!p) return "";
     const isSel = selPid === n.pid;
-    const isDim = hasSel && !connectedPids.has(n.pid);
+    const isSearchHit = sq && searchPids.has(n.pid);
+    const isDim = (hasSel && !connectedPids.has(n.pid)) || (sq && !isSearchHit);
     const isExcl = state.excludedPids.has(n.pid);
     const stripe = roleStripe[n.role] || "#64748b";
     const title = n.image.length > 22 ? n.image.slice(0, 21) + "…" : n.image;
@@ -1434,13 +1691,13 @@ function renderProcessGraph() {
     const stateDot = n.exited ? "#64748b" : "#10b981";
     const stateTxt = n.exited ? "EXITED" : "ACTIVE";
     const bgFill = isExcl ? "#0c111d" : (n.alert_count > 0 ? "#1e1220" : "#111a2e");
-    const borderCol = isSel ? "#38bdf8" : (n.alert_count > 0 ? "#991b1b" : "#253552");
+    const borderCol = isSel ? "#38bdf8" : (isSearchHit ? "#fbbf24" : (n.alert_count > 0 ? "#991b1b" : "#253552"));
     const payloadTag = n.payload_count > 0 ? ` · ${n.payload_count} data` : "";
 
     return `
       <g class="g-node ${isSel ? "selected" : ""} ${isDim ? "dimmed" : ""} ${isExcl ? "excluded" : ""}"
          data-node-pid="${n.pid}" transform="translate(${p.x}, ${p.y})">
-        <rect class="g-node-box" width="${NODE_W}" height="${NODE_H}" rx="7" fill="${bgFill}" stroke="${borderCol}" stroke-width="1.3" />
+        <rect class="g-node-box" width="${NODE_W}" height="${NODE_H}" rx="7" fill="${bgFill}" stroke="${borderCol}" stroke-width="${isSearchHit ? "2.2" : "1.3"}" />
         <rect x="0" y="0" width="5" height="${NODE_H}" rx="2.5" fill="${stripe}" />
         <circle cx="${NODE_W - 14}" cy="15" r="4" fill="${stateDot}" />
         <text x="14" y="20" fill="#f1f5f9" font-family="Segoe UI, sans-serif" font-size="12" font-weight="700"
@@ -1462,22 +1719,26 @@ function renderProcessGraph() {
     `;
   }).join("");
 
-  // Build Resource SVG nodes
+  // Build Resource & Cluster SVG nodes
   const resNodesSvg = visibleResNodes.map((rn) => {
     const p = resPos.get(rn.id);
     if (!p) return "";
     const isSel = selResId === rn.id;
-    const isDim = hasSel && !connectedRes.has(rn.id);
+    const isSearchHit = sq && searchRes.has(rn.id);
+    const isDim = (hasSel && !connectedRes.has(rn.id)) || (sq && !isSearchHit);
     const col = edgeColor[rn.kind] || "#64748b";
     const lbl = rn.label.length > 26 ? rn.label.slice(0, 25) + "…" : rn.label;
+    const dataAttr = rn.isCluster ? `data-cluster-key="${esc(rn.clusterKey)}"` : `data-res-id="${esc(rn.id)}"`;
+    const strokeStyle = rn.isCluster ? `stroke-dasharray="5 2"` : "";
+    const fillBg = rn.isCluster ? "#101b30" : "#0d1525";
     return `
       <g class="g-node ${isSel ? "selected" : ""} ${isDim ? "dimmed" : ""}"
-         data-res-id="${esc(rn.id)}" transform="translate(${p.x}, ${p.y})">
-        <rect class="g-node-box" width="${RES_W}" height="${RES_H}" rx="6" fill="#0d1525" stroke="${isSel ? "#38bdf8" : col}" stroke-width="${isSel ? "2" : "1"}" stroke-opacity="0.7" />
+         ${dataAttr} transform="translate(${p.x}, ${p.y})">
+        <rect class="g-node-box" width="${RES_W}" height="${RES_H}" rx="6" fill="${fillBg}" stroke="${isSel ? "#38bdf8" : (isSearchHit ? "#fbbf24" : col)}" stroke-width="${isSel || isSearchHit ? "2" : "1.1"}" ${strokeStyle} stroke-opacity="0.85" />
         <rect x="0" y="0" width="4" height="${RES_H}" rx="2" fill="${col}" />
-        <text x="12" y="18" fill="${col}" font-family="Cascadia Code, Consolas, monospace" font-size="9" font-weight="800">${esc(rn.kind.toUpperCase())}${rn.payload_count ? ` · ${rn.payload_count} DATA` : ""}</text>
+        <text x="12" y="18" fill="${col}" font-family="Cascadia Code, Consolas, monospace" font-size="9" font-weight="800">${rn.isCluster ? "CLUSTER · " : ""}${esc(rn.kind.toUpperCase())}${rn.payload_count ? ` · ${rn.payload_count} DATA` : ""}</text>
         <text x="12" y="34" fill="#e2e8f0" font-family="Cascadia Code, Consolas, monospace" font-size="10.5" font-weight="600">${esc(lbl)}</text>
-        <text x="12" y="46" fill="#64748b" font-family="Cascadia Code, Consolas, monospace" font-size="9">${rn.count} op(s) · ${(rn.pids || []).length} proc</text>
+        <text x="12" y="46" fill="#64748b" font-family="Cascadia Code, Consolas, monospace" font-size="9">${rn.isCluster ? `Click to expand ${rn.memberCount} items · ${rn.count} ops` : `${rn.count} op(s) · ${(rn.pids || []).length} proc`}</text>
       </g>
     `;
   }).join("");
@@ -1519,6 +1780,16 @@ function renderProcessGraph() {
     });
   });
 
+  svg.querySelectorAll("[data-cluster-key]").forEach((el) => {
+    el.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const ck = el.dataset.clusterKey;
+      if (state.graphExpandedClusters.has(ck)) state.graphExpandedClusters.delete(ck);
+      else state.graphExpandedClusters.add(ck);
+      renderProcessGraph();
+    });
+  });
+
   svg.querySelectorAll(".g-edge-group[data-proc-edge-idx]").forEach((el) => {
     el.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -1535,13 +1806,50 @@ function renderProcessGraph() {
     el.addEventListener("click", (ev) => {
       ev.stopPropagation();
       const edge = visibleResEdges[Number(el.dataset.resEdgeIdx)];
-      if (edge) {
+      if (edge && !edge.isCluster) {
         state.graphSelection = { type: "edge", edge };
         renderProcessGraph();
         renderGraphInspector();
       }
     });
   });
+}
+
+function downloadBlobFile(filename, content, mime) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportGraphSvg() {
+  const svg = $("proc-graph-svg");
+  if (!svg || !svg.innerHTML.trim()) return toast("No graph to export.", true);
+  const { w, h } = state.graphBounds;
+  const clone = svg.cloneNode(true);
+  clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  clone.setAttribute("width", String(Math.ceil(w)));
+  clone.setAttribute("height", String(Math.ceil(h)));
+  clone.setAttribute("viewBox", `0 0 ${Math.ceil(w)} ${Math.ceil(h)}`);
+  const rootG = clone.querySelector("#proc-graph-root");
+  if (rootG) rootG.setAttribute("transform", "translate(0,0) scale(1)");
+  const bg = `<rect width="100%" height="100%" fill="#070b14"/>`;
+  const markup = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${Math.ceil(w)}" height="${Math.ceil(h)}" viewBox="0 0 ${Math.ceil(w)} ${Math.ceil(h)}">${bg}${clone.innerHTML}</svg>`;
+  const base = (state.currentSessionDir || "nanga_graph").split(/[\\/]/).pop();
+  downloadBlobFile(`${base}_graph.svg`, markup, "image/svg+xml;charset=utf-8");
+  toast(`Exported ${base}_graph.svg`);
+}
+
+function exportGraphJson() {
+  const g = getGraphData();
+  const base = (state.currentSessionDir || "nanga_graph").split(/[\\/]/).pop();
+  downloadBlobFile(`${base}_graph.json`, JSON.stringify(g, null, 2), "application/json;charset=utf-8");
+  toast(`Exported ${base}_graph.json`);
 }
 
 function renderOpCardsInto(container, rows, emptyMsg = "No operations recorded.") {
@@ -1724,6 +2032,8 @@ function renderGraphInspector() {
 
   const isExcl = state.excludedPids.has(node.pid);
   const children = (g.edges || []).filter((e) => e.kind === "child" && e.src === node.pid);
+  const indirectOut = (g.edges || []).filter((e) => e.kind === "indirect_spawn" && e.src === node.pid);
+  const indirectIn = (g.edges || []).filter((e) => e.kind === "indirect_spawn" && e.dst === node.pid);
   const injectedOut = (g.edges || []).filter((e) => e.kind === "injected" && e.src === node.pid);
   const injectedIn = (g.edges || []).filter((e) => e.kind === "injected" && e.dst === node.pid);
   const interactedOut = (g.edges || []).filter((e) => e.kind === "interacted" && e.src === node.pid);
@@ -1758,6 +2068,7 @@ function renderGraphInspector() {
 
     <div class="gi-actions">
       <button class="btn btn-xs btn-primary" id="gi-btn-tl">All Events</button>
+      <button class="btn btn-xs" id="gi-btn-bm">★ Bookmark</button>
       <button class="btn btn-xs ${isExcl ? "btn-success" : "btn-danger"}" id="gi-btn-excl">
         ${isExcl ? "Restore to Data" : "Exclude Process"}
       </button>
@@ -1791,6 +2102,8 @@ function renderGraphInspector() {
         </div>` : ""}
 
       ${children.length ? `<div class="gi-section"><div class="gi-sec-title">Spawned Children (${children.length})</div>${renderRelList(children, "dst", "tag-cyan")}</div>` : ""}
+      ${indirectOut.length ? `<div class="gi-section"><div class="gi-sec-title">Indirect Spawns (${indirectOut.length})</div>${renderRelList(indirectOut, "dst", "tag-pink")}</div>` : ""}
+      ${indirectIn.length ? `<div class="gi-section"><div class="gi-sec-title">Indirectly Spawned By (${indirectIn.length})</div>${renderRelList(indirectIn, "src", "tag-pink")}</div>` : ""}
       ${injectedOut.length ? `<div class="gi-section"><div class="gi-sec-title">Injected Into (${injectedOut.length})</div>${renderRelList(injectedOut, "dst", "tag-red")}</div>` : ""}
       ${injectedIn.length ? `<div class="gi-section"><div class="gi-sec-title">Injected By (${injectedIn.length})</div>${renderRelList(injectedIn, "src", "tag-red")}</div>` : ""}
       ${interactedOut.length ? `<div class="gi-section"><div class="gi-sec-title">Interacted With (${interactedOut.length})</div>${renderRelList(interactedOut, "dst", "tag-amber")}</div>` : ""}
@@ -1819,6 +2132,16 @@ function renderGraphInspector() {
   `;
 
   $("gi-btn-tl").addEventListener("click", () => jumpToTimelinePid(node.pid));
+  $("gi-btn-bm").addEventListener("click", () => {
+    addBookmark({
+      kind: "process",
+      ref_id: String(node.pid),
+      pid: node.pid,
+      title: `${node.image} (PID ${node.pid})`,
+      tag: (node.role || "PROCESS").toUpperCase(),
+      note: (node.cmdline || node.full_path || `${node.event_count || 0} events`).slice(0, 180),
+    });
+  });
   $("gi-btn-excl").addEventListener("click", () => toggleExcludePid(node.pid, false));
   const subBtn = $("gi-btn-excl-tree");
   if (subBtn) subBtn.addEventListener("click", () => toggleExcludePid(node.pid, true));
@@ -1971,6 +2294,7 @@ async function loadTimelinePage() {
         evasion_only: $("tl-evasion").checked,
         remote_only: $("tl-remote").checked,
         data_only: $("tl-data-only").checked,
+        use_raw: $("tl-use-raw").checked,
         limit: state.tlLimit,
         offset: state.tlOffset,
       },
@@ -2184,6 +2508,167 @@ function renderDumpViewer() {
       : (d.strings.join("\n") || "(no printable strings >= 5 chars)");
 }
 
+// ---------------------------------------------------------------------------
+// Analyst Notes, Bookmarks & Session Comparison
+// ---------------------------------------------------------------------------
+async function addBookmark(bm) {
+  if (!state.currentSessionDir) return;
+  const entry = {
+    id: `bm_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+    created_at: new Date().toISOString(),
+    ...bm,
+  };
+  if (!state.currentNotes || typeof state.currentNotes !== "object") {
+    state.currentNotes = { session_note: "", bookmarks: [] };
+  }
+  if (!Array.isArray(state.currentNotes.bookmarks)) state.currentNotes.bookmarks = [];
+  state.currentNotes.bookmarks.unshift(entry);
+  try {
+    await invoke("save_session_notes", { runDir: state.currentSessionDir, notes: state.currentNotes });
+    renderNotesTab();
+    toast(`Bookmarked: ${entry.title}`);
+  } catch (e) {
+    toast("Failed to save bookmark: " + e, true);
+  }
+}
+
+async function saveNotes() {
+  if (!state.currentSessionDir) return;
+  if (!state.currentNotes || typeof state.currentNotes !== "object") {
+    state.currentNotes = { session_note: "", bookmarks: [] };
+  }
+  state.currentNotes.session_note = $("notes-session-text")?.value || "";
+  try {
+    await invoke("save_session_notes", { runDir: state.currentSessionDir, notes: state.currentNotes });
+    toast("Session notes saved to notes.json.");
+  } catch (e) {
+    toast("Failed to save notes: " + e, true);
+  }
+}
+
+function renderNotesTab() {
+  const notes = state.currentNotes || { session_note: "", bookmarks: [] };
+  const ta = $("notes-session-text");
+  if (ta) ta.value = notes.session_note || "";
+  const bms = Array.isArray(notes.bookmarks) ? notes.bookmarks : [];
+  if ($("notes-bm-count")) $("notes-bm-count").textContent = String(bms.length);
+  const box = $("notes-bm-list");
+  if (!box) return;
+  if (!bms.length) {
+    box.innerHTML = `<div class="empty-hint">Click ★ Bookmark on any event or process to pin key evidence here.</div>`;
+    return;
+  }
+  box.innerHTML = bms.map((bm, idx) => `
+    <div class="bm-card">
+      <div class="bm-head">
+        <div>
+          <span class="tag tag-cyan">${esc((bm.kind || "item").toUpperCase())}</span>
+          ${bm.tag ? `<span class="tag tag-slate">${esc(bm.tag)}</span>` : ""}
+          <strong class="mono">${esc(bm.title || bm.ref_id || "")}</strong>
+        </div>
+        <div style="display:flex;gap:4px">
+          ${bm.pid ? `<button class="btn btn-xs" data-bm-jump="${idx}">Inspect</button>` : ""}
+          <button class="btn btn-xs btn-danger" data-bm-del="${idx}" title="Remove bookmark">×</button>
+        </div>
+      </div>
+      ${bm.note ? `<div class="mono muted" style="margin-top:4px;word-break:break-all">${esc(bm.note)}</div>` : ""}
+    </div>
+  `).join("");
+
+  box.querySelectorAll("button[data-bm-jump]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const bm = bms[Number(btn.dataset.bmJump)];
+      if (!bm) return;
+      if (bm.kind === "process" && bm.pid) {
+        jumpToGraphPid(Number(bm.pid));
+      } else if (bm.pid) {
+        jumpToTimelinePid(Number(bm.pid));
+      }
+    });
+  });
+
+  box.querySelectorAll("button[data-bm-del]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const idx = Number(btn.dataset.bmDel);
+      state.currentNotes.bookmarks.splice(idx, 1);
+      try {
+        await invoke("save_session_notes", { runDir: state.currentSessionDir, notes: state.currentNotes });
+        renderNotesTab();
+      } catch (e) {
+        toast("Failed to remove bookmark: " + e, true);
+      }
+    });
+  });
+}
+
+function renderCompareTab() {
+  const sel = $("cmp-target-select");
+  if (!sel) return;
+  const others = (state.sessions || []).filter((s) => s.run_dir !== state.currentSessionDir);
+  if (!others.length) {
+    sel.innerHTML = `<option value="">(No other sessions available)</option>`;
+  } else {
+    sel.innerHTML = others.map((s) =>
+      `<option value="${esc(s.run_dir)}">${esc(s.name)} [${esc(s.verdict)} · ${s.risk_score}/100]</option>`
+    ).join("");
+  }
+  const box = $("cmp-results");
+  if (box) {
+    box.innerHTML = `<div class="empty-hint">Select another session above and click Compare Runs to view side-by-side diffs of processes, files, registry keys, network IOCs, MITRE hits, and alerts.</div>`;
+  }
+}
+
+async function runSessionCompare() {
+  const dirA = state.currentSessionDir;
+  const dirB = $("cmp-target-select")?.value;
+  if (!dirA || !dirB) return toast("Select another session to compare.", true);
+  const box = $("cmp-results");
+  box.innerHTML = `<div class="empty-hint">Computing cross-session diff...</div>`;
+  try {
+    const diff = await invoke("compare_sessions", { runDirA: dirA, runDirB: dirB });
+    const a = diff.session_a || {};
+    const b = diff.session_b || {};
+    const sections = [
+      ["Processes", diff.processes],
+      ["Behavioral Alerts", diff.alerts],
+      ["MITRE ATT&CK Techniques", diff.mitre],
+      ["Files Written", diff.files_written],
+      ["Files Deleted", diff.files_deleted],
+      ["Registry Values Set", diff.registry_set],
+      ["DNS / TLS Domains", diff.domains],
+      ["Network IPs / Flows", diff.ips],
+    ];
+    const renderList = (arr) => (arr && arr.length)
+      ? arr.map((x) => `<div>${esc(x)}</div>`).join("")
+      : `<div class="muted">(none)</div>`;
+
+    box.innerHTML = `
+      <div class="kpi-grid" style="margin-bottom:12px">
+        <div class="kpi"><div class="kpi-label">Session A (Current)</div><div class="kpi-val sm cyan">${esc(a.name || "")}</div><div class="muted mono">${esc(a.verdict || "")} (${a.risk_score ?? 0}) · ${a.process_count ?? 0} procs · ${a.alert_count ?? 0} alerts</div></div>
+        <div class="kpi"><div class="kpi-label">Session B (Target)</div><div class="kpi-val sm amber">${esc(b.name || "")}</div><div class="muted mono">${esc(b.verdict || "")} (${b.risk_score ?? 0}) · ${b.process_count ?? 0} procs · ${b.alert_count ?? 0} alerts</div></div>
+      </div>
+      ${sections.map(([title, sec]) => {
+        const oa = sec?.only_a || [];
+        const ob = sec?.only_b || [];
+        const cm = sec?.common || [];
+        return `
+          <div style="margin-bottom:14px">
+            <h3 style="margin:0 0 4px;font-size:12.5px">${title} <span class="muted mono">(+${oa.length} only A · +${ob.length} only B · ${cm.length} shared)</span></h3>
+            <div class="cmp-grid">
+              <div class="cmp-col only-a"><h4>Only in A (${oa.length})</h4><div class="cmp-list">${renderList(oa)}</div></div>
+              <div class="cmp-col only-b"><h4>Only in B (${ob.length})</h4><div class="cmp-list">${renderList(ob)}</div></div>
+              <div class="cmp-col common"><h4>Shared (${cm.length})</h4><div class="cmp-list">${renderList(cm)}</div></div>
+            </div>
+          </div>
+        `;
+      }).join("")}
+    `;
+  } catch (e) {
+    box.innerHTML = `<div class="empty-hint">${esc(e)}</div>`;
+    toast("Compare failed: " + e, true);
+  }
+}
+
 async function executeSql() {
   if (!state.currentSessionDir) return;
   const sql = $("sql-input").value.trim();
@@ -2257,6 +2742,52 @@ function initGraphInteractions() {
     const el = $(id);
     if (el) el.addEventListener("change", () => { renderProcessGraph(); fitGraphToView(); });
   });
+
+  if ($("gr-search")) {
+    $("gr-search").addEventListener("input", (e) => {
+      state.graphSearch = e.target.value;
+      renderProcessGraph();
+    });
+  }
+  if ($("gr-toggle-clusters")) {
+    $("gr-toggle-clusters").addEventListener("click", () => {
+      state.graphExpandAll = !state.graphExpandAll;
+      if (!state.graphExpandAll) state.graphExpandedClusters.clear();
+      $("gr-toggle-clusters").textContent = state.graphExpandAll ? "Collapse All" : "Expand All";
+      renderProcessGraph();
+      fitGraphToView();
+    });
+  }
+  if ($("gr-export-svg")) $("gr-export-svg").addEventListener("click", exportGraphSvg);
+  if ($("gr-export-json")) $("gr-export-json").addEventListener("click", exportGraphJson);
+  if ($("gr-scrubber")) {
+    $("gr-scrubber").addEventListener("input", (e) => {
+      state.graphScrubPct = Number(e.target.value);
+      renderProcessGraph();
+    });
+  }
+  if ($("gr-play")) {
+    $("gr-play").addEventListener("click", () => {
+      if (state.graphPlayTimer) {
+        clearInterval(state.graphPlayTimer);
+        state.graphPlayTimer = null;
+        $("gr-play").textContent = "▶ Play";
+        return;
+      }
+      if (state.graphScrubPct >= 100) state.graphScrubPct = 0;
+      $("gr-play").textContent = "⏸ Pause";
+      state.graphPlayTimer = setInterval(() => {
+        state.graphScrubPct = Math.min(100, state.graphScrubPct + 4);
+        if ($("gr-scrubber")) $("gr-scrubber").value = String(state.graphScrubPct);
+        renderProcessGraph();
+        if (state.graphScrubPct >= 100) {
+          clearInterval(state.graphPlayTimer);
+          state.graphPlayTimer = null;
+          $("gr-play").textContent = "▶ Play";
+        }
+      }, 220);
+    });
+  }
 }
 
 async function init() {
@@ -2303,14 +2834,36 @@ async function init() {
   $("drv-filter").addEventListener("input", renderDriverPicker);
   $("btn-launch-capture").addEventListener("click", launchCapture);
 
-  // Live capture filters & stop
-  document.querySelectorAll("#live-proc-filters .fpill").forEach((b) => {
+  // Live capture filters, graph toggle, event tail & stop
+  document.querySelectorAll("#live-proc-filters .fpill[data-lfilter]").forEach((b) => {
     b.addEventListener("click", () => {
       state.liveProcFilter = b.dataset.lfilter;
-      document.querySelectorAll("#live-proc-filters .fpill").forEach((x) => x.classList.toggle("active", x === b));
+      document.querySelectorAll("#live-proc-filters .fpill[data-lfilter]").forEach((x) => x.classList.toggle("active", x === b));
       renderLiveWidgets();
     });
   });
+  if ($("btn-live-graph-toggle")) {
+    $("btn-live-graph-toggle").addEventListener("click", () => {
+      state.liveGraphMode = !state.liveGraphMode;
+      $("btn-live-graph-toggle").classList.toggle("active", state.liveGraphMode);
+      $("live-graph-wrap")?.classList.toggle("hidden", !state.liveGraphMode);
+      $("live-procs-box")?.classList.toggle("hidden", state.liveGraphMode);
+      if (state.liveGraphMode) renderLiveGraph();
+    });
+  }
+  if ($("live-tail-filter")) $("live-tail-filter").addEventListener("input", renderLiveEventTail);
+  if ($("btn-live-tail-pause")) {
+    $("btn-live-tail-pause").addEventListener("click", () => {
+      state.liveTailPaused = !state.liveTailPaused;
+      $("btn-live-tail-pause").textContent = state.liveTailPaused ? "Resume" : "Pause";
+    });
+  }
+  if ($("btn-live-tail-clear")) {
+    $("btn-live-tail-clear").addEventListener("click", () => {
+      state.liveEvents = [];
+      renderLiveEventTail();
+    });
+  }
 
   $("btn-stop-capture").addEventListener("click", async () => {
     try {
@@ -2351,6 +2904,7 @@ async function init() {
     $("tl-data-only").checked = false;
     $("tl-evasion").checked = false;
     $("tl-remote").checked = false;
+    $("tl-use-raw").checked = false;
     state.tlOffset = 0;
     loadTimelinePage();
   });
@@ -2360,11 +2914,32 @@ async function init() {
     loadTimelinePage();
   });
   $("tl-data-only").addEventListener("change", () => { state.tlOffset = 0; loadTimelinePage(); });
+  $("tl-use-raw").addEventListener("change", () => { state.tlOffset = 0; loadTimelinePage(); });
   $("tl-search").addEventListener("keydown", (e) => { if (e.key === "Enter") { state.tlOffset = 0; loadTimelinePage(); } });
   $("tl-prev").addEventListener("click", () => { state.tlOffset = Math.max(0, state.tlOffset - state.tlLimit); loadTimelinePage(); });
   $("tl-next").addEventListener("click", () => { state.tlOffset += state.tlLimit; loadTimelinePage(); });
 
   $("btn-open-report").addEventListener("click", () => invoke("open_path", { target: `${state.currentSessionDir}\\report.html` }).catch((e) => toast(String(e), true)));
+  $("btn-open-raw-jsonl").addEventListener("click", () => {
+    const b = state.currentBundle || {};
+    const target = b.raw_jsonl_path || b.jsonl_path;
+    if (!target) return toast("No JSONL file found in this session.", true);
+    invoke("open_path", { target }).catch((e) => toast(String(e), true));
+  });
+  if ($("btn-replay-nbin")) {
+    $("btn-replay-nbin").addEventListener("click", async () => {
+      if (!state.currentSessionDir) return;
+      try {
+        toast("Replaying compressed .nbin archive to *_raw.jsonl...");
+        const out = await invoke("replay_nbin_session", { runDir: state.currentSessionDir, filterPids: null });
+        const lastLine = out.split("\n").filter(Boolean).pop() || "Replay complete.";
+        toast(lastLine);
+        await openSession(state.currentSessionDir);
+      } catch (e) { toast("Replay .nbin failed: " + e, true); }
+    });
+  }
+  if ($("btn-save-notes")) $("btn-save-notes").addEventListener("click", saveNotes);
+  if ($("btn-run-compare")) $("btn-run-compare").addEventListener("click", runSessionCompare);
   $("btn-open-wireshark").addEventListener("click", () => invoke("open_in_wireshark", { pcapPath: `${state.currentSessionDir}\\capture.pcapng` }).catch((e) => toast(String(e), true)));
   $("btn-open-folder").addEventListener("click", () => invoke("open_path", { target: state.currentSessionDir }).catch((e) => toast(String(e), true)));
   $("btn-open-stix").addEventListener("click", () => invoke("open_path", { target: `${state.currentSessionDir}\\iocs_stix.json` }).catch((e) => toast(String(e), true)));
@@ -2423,6 +2998,19 @@ async function init() {
   await listen("nanga://alert", ({ payload: a }) => {
     state.liveAlerts.push(a);
     renderLiveWidgets();
+  });
+
+  let liveTailRaf = null;
+  await listen("nanga://event", ({ payload: ev }) => {
+    if (state.liveTailPaused) return;
+    state.liveEvents.push(ev);
+    if (state.liveEvents.length > 500) state.liveEvents.splice(0, state.liveEvents.length - 500);
+    if (!liveTailRaf) {
+      liveTailRaf = setTimeout(() => {
+        liveTailRaf = null;
+        renderLiveEventTail();
+      }, 140);
+    }
   });
 
   await listen("nanga://process", ({ payload: p }) => {

@@ -53,7 +53,8 @@ public:
                    ULONG openProc, ULONG createThreadEx, ULONG queueApc,
                    ULONG setCtx, ULONG resumeThr, ULONG unmapView,
                    ULONG loadDrv, ULONG adjPriv, ULONG impAnon, ULONG setTok,
-                   ULONG setInfoThr, ULONG setInfoProc, ULONG openSec) {
+                   ULONG setInfoThr, ULONG setInfoProc, ULONG openSec,
+                   ULONG termProc = 0, ULONG createPipe = 0) {
         m_ssnAllocVM        = allocVm;
         m_ssnProtectVM      = protectVm;
         m_ssnWriteVM        = writeVm;
@@ -71,6 +72,8 @@ public:
         m_ssnSetInfoThr     = setInfoThr;
         m_ssnSetInfoProc    = setInfoProc;
         m_ssnOpenSec        = openSec;
+        m_ssnTermProc       = termProc;
+        m_ssnCreatePipe     = createPipe;
     }
 
     void ObserveLive(const SYSCALL_LOG_ENTRY& e) {
@@ -199,11 +202,79 @@ public:
                  "NtSetInformationProcess(ProcessBreakOnTermination)");
         }
 
-        // 10. Registry Persistence
-        if (rawSSN == 0x999 && e.Param1 == 1 /* RegNtPreSetValueKey / 20 */) {
+        // 10. Registry Persistence & Service Tampering
+        if (rawSSN == 0x999 && (e.Param1 == 20 || e.Param1 == 1)) {
             CheckRegPersistence(e, img);
-        } else if (rawSSN == 0x999 && (e.Param1 == 20 || e.Param1 == 1)) {
-            CheckRegPersistence(e, img);
+            std::string regPl((const char*)e.DataPayload);
+            if (StrContainsCI(regPl, "\\currentcontrolset\\services\\") &&
+                (StrContainsCI(regPl, "\\start") || StrContainsCI(regPl, "\\imagepath"))) {
+                Emit(e.Timestamp.QuadPart, e.ProcessId, 0,
+                     "HIGH", "SERVICE_TAMPERING", img,
+                     "Service configuration key modified: " + regPl);
+            }
+            if (StrContainsCI(regPl, "\\taskcache\\tree\\")) {
+                Emit(e.Timestamp.QuadPart, e.ProcessId, 0,
+                     "HIGH", "SCHTASK_PERSISTENCE", img,
+                     "Scheduled Task registry modified: " + regPl);
+            }
+        }
+
+        // 11. AV / EDR Security Process Kill Attempt
+        if ((m_ssnTermProc && rawSSN == m_ssnTermProc) ||
+            (m_ssnOpenProc && rawSSN == m_ssnOpenProc && (e.Param2 & 0x0001 /* PROCESS_TERMINATE */))) {
+            if (e.TargetProcessId > 4 && e.TargetProcessId != e.ProcessId && IsSecurityProcess(tgtImg)) {
+                Emit(e.Timestamp.QuadPart, e.ProcessId, e.TargetProcessId,
+                     "CRITICAL", "AV_EDR_KILL_ATTEMPT", img,
+                     std::string(rawSSN == m_ssnTermProc ? "NtTerminateProcess" : "NtOpenProcess(PROCESS_TERMINATE)") +
+                     " targeting security process " + tgtImg + " (pid=" + std::to_string(e.TargetProcessId) + ")");
+            }
+        }
+
+        // 12. Shadow Copy Deletion / WMI / Schtasks Execution via ProcessCreate
+        if (rawSSN == 0x888 && e.DataPayload[0] != 0) {
+            std::string cmd((const char*)e.DataPayload);
+            if ((StrContainsCI(cmd, "vssadmin") && StrContainsCI(cmd, "delete") && StrContainsCI(cmd, "shadow")) ||
+                (StrContainsCI(cmd, "wmic") && StrContainsCI(cmd, "shadowcopy") && StrContainsCI(cmd, "delete")) ||
+                (StrContainsCI(cmd, "bcdedit") && StrContainsCI(cmd, "recoveryenabled") && StrContainsCI(cmd, "no")) ||
+                (StrContainsCI(cmd, "wbadmin") && StrContainsCI(cmd, "delete") && StrContainsCI(cmd, "catalog"))) {
+                Emit(e.Timestamp.QuadPart, e.ProcessId, (DWORD)e.Param1,
+                     "CRITICAL", "SHADOW_COPY_DELETION", img,
+                     "Recovery/backup destruction command: " + cmd.substr(0, 220));
+            } else if ((StrContainsCI(cmd, "schtasks") && (StrContainsCI(cmd, "/create") || StrContainsCI(cmd, "-create"))) ||
+                       (StrContainsCI(cmd, "wmic") && StrContainsCI(cmd, "process") && StrContainsCI(cmd, "create"))) {
+                Emit(e.Timestamp.QuadPart, e.ProcessId, (DWORD)e.Param1,
+                     "HIGH", "WMI_OR_SCHTASK_EXEC", img,
+                     "Scheduled task / WMI execution: " + cmd.substr(0, 220));
+            } else if ((StrContainsCI(cmd, "sc.exe") || StrContainsCI(cmd, "sc ") || StrContainsCI(cmd, "net.exe") || StrContainsCI(cmd, "net ")) &&
+                       (StrContainsCI(cmd, "stop ") || StrContainsCI(cmd, "delete ") || StrContainsCI(cmd, "disabled"))) {
+                Emit(e.Timestamp.QuadPart, e.ProcessId, (DWORD)e.Param1,
+                     "HIGH", "SERVICE_STOP_COMMAND", img,
+                     "Service stop/disable command: " + cmd.substr(0, 220));
+            }
+        }
+
+        // 13. Credential Hive / NTDS File Access
+        if ((rawSSN == 0xF01 || rawSSN == 0xF04) && e.DataPayload[0] != 0) {
+            std::string path((const char*)e.DataPayload);
+            if (StrContainsCI(path, "\\system32\\config\\sam") ||
+                StrContainsCI(path, "\\system32\\config\\security") ||
+                StrContainsCI(path, "\\ntds\\ntds.dit")) {
+                Emit(e.Timestamp.QuadPart, e.ProcessId, 0,
+                     "CRITICAL", "CREDENTIAL_HIVE_ACCESS", img,
+                     "Direct file access to credential store: " + path);
+            }
+        }
+
+        // 14. Suspicious C2 Named Pipe Creation
+        if (m_ssnCreatePipe && rawSSN == m_ssnCreatePipe && e.DataPayload[0] != 0) {
+            std::string pipe((const char*)e.DataPayload);
+            if (StrContainsCI(pipe, "msagent_") || StrContainsCI(pipe, "MSSE-") ||
+                StrContainsCI(pipe, "postex_") || StrContainsCI(pipe, "status_") ||
+                StrContainsCI(pipe, "DserNamePipe") || StrContainsCI(pipe, "gruntsvc")) {
+                Emit(e.Timestamp.QuadPart, e.ProcessId, 0,
+                     "HIGH", "NAMED_PIPE_C2", img,
+                     "Suspicious C2 named pipe created: " + pipe);
+            }
         }
     }
 
@@ -291,6 +362,18 @@ private:
         if (cb) cb(a);
     }
 
+    static bool IsSecurityProcess(const std::string& img) {
+        static const char* kSecProcs[] = {
+            "msmpeng", "mpdefendercore", "nissrv", "mssense", "senseir", "securityhealth",
+            "csfalcon", "sentinelagent", "sentinelone", "cb.exe", "carbonblack", "cylancesvc",
+            "ekrn.exe", "avp.exe", "mcshield", "sophos", "sysmon", "windefend", "edr", "crowdstrike"
+        };
+        for (const char* p : kSecProcs) {
+            if (StrContainsCI(img, p)) return true;
+        }
+        return false;
+    }
+
     static std::string SafeImg(const UCHAR* s) {
         std::string out;
         for (int i = 0; i < MAX_IMAGE_NAME && s[i]; i++) out.push_back((char)s[i]);
@@ -349,4 +432,5 @@ private:
     ULONG m_ssnSetCtx = 0, m_ssnResumeThr = 0, m_ssnUnmapView = 0;
     ULONG m_ssnLoadDrv = 0, m_ssnAdjPriv = 0, m_ssnImpAnon = 0, m_ssnSetTok = 0;
     ULONG m_ssnSetInfoThr = 0, m_ssnSetInfoProc = 0, m_ssnOpenSec = 0;
+    ULONG m_ssnTermProc = 0, m_ssnCreatePipe = 0;
 };

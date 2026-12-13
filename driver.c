@@ -877,16 +877,25 @@ static ULONG ReadSsnOverride(PCWSTR valueName) {
     return 0;
 }
 
+static volatile LONG g_ActiveSsdtHooks = 0;
+static volatile LONG g_ExpectedSsdtHooks = 0;
+
 #define INSTALL_HOOK(name, funcString) \
+    InterlockedIncrement(&g_ExpectedSsdtHooks); \
     g_SSN_##name = ReadSsnOverride(funcString); \
     if (!g_SSN_##name) g_SSN_##name = GetSyscallNumber(funcString); \
-    if (g_SSN_##name) InstallSSDTHook(g_SSN_##name, &Hooked##name, &g_OrigEnt_##name, &g_OrigAddr_##name, &g_Cave_##name);
+    if (g_SSN_##name && NT_SUCCESS(InstallSSDTHook(g_SSN_##name, &Hooked##name, &g_OrigEnt_##name, &g_OrigAddr_##name, &g_Cave_##name))) { \
+        InterlockedIncrement(&g_ActiveSsdtHooks); \
+    }
 
 #define INSTALL_HOOK_UM(name, kernelString, ntdllString) \
+    InterlockedIncrement(&g_ExpectedSsdtHooks); \
     g_SSN_##name = ReadSsnOverride(kernelString); \
     if (!g_SSN_##name) g_SSN_##name = GetSyscallNumberFromNtdll(ntdllString); \
     if (!g_SSN_##name) g_SSN_##name = GetSyscallNumber(kernelString); \
-    if (g_SSN_##name) InstallSSDTHook(g_SSN_##name, &Hooked##name, &g_OrigEnt_##name, &g_OrigAddr_##name, &g_Cave_##name);
+    if (g_SSN_##name && NT_SUCCESS(InstallSSDTHook(g_SSN_##name, &Hooked##name, &g_OrigEnt_##name, &g_OrigAddr_##name, &g_Cave_##name))) { \
+        InterlockedIncrement(&g_ActiveSsdtHooks); \
+    }
 
 #define REMOVE_HOOK(name) RemoveSSDTHook(g_SSN_##name, g_OrigEnt_##name, g_Cave_##name);
 
@@ -2501,9 +2510,10 @@ NTSTATUS HookedNtCreateUserProcess(
         if (SafeCopyFromUser(&imgUs, pParams + 0x60, sizeof(imgUs)) &&
             imgUs.Buffer && imgUs.Length > 0) {
             ULONG wchars = imgUs.Length / sizeof(WCHAR);
-            ULONG cap = MAX_WRITTEN_DATA - 1;
+            ULONG cap = 511; // cap kernel stack buffer at 1024 B
+            if (cap > MAX_WRITTEN_DATA - 1) cap = MAX_WRITTEN_DATA - 1;
             if (wchars > cap) wchars = cap;
-            WCHAR wbuf[MAX_WRITTEN_DATA];
+            WCHAR wbuf[512];
             if (SafeCopyFromUser(wbuf, imgUs.Buffer, wchars * sizeof(WCHAR))) {
                 for (ULONG i = 0; i < wchars; i++) {
                     WCHAR w = wbuf[i];
@@ -2904,9 +2914,10 @@ NTSTATUS HookedNtCreateSymLink(PHANDLE LinkHandle, ACCESS_MASK DesiredAccess,
         UNICODE_STRING ltUs = { 0 };
         if (SafeCopyFromUser(&ltUs, LinkTarget, sizeof(ltUs)) && ltUs.Buffer && ltUs.Length > 0) {
             ULONG wchars = ltUs.Length / sizeof(WCHAR);
-            ULONG cap = MAX_WRITTEN_DATA - 1;
+            ULONG cap = 511; // cap kernel stack buffer at 1024 B
+            if (cap > MAX_WRITTEN_DATA - 1) cap = MAX_WRITTEN_DATA - 1;
             if (wchars > cap) wchars = cap;
-            WCHAR wbuf[MAX_WRITTEN_DATA];
+            WCHAR wbuf[512];
             if (SafeCopyFromUser(wbuf, ltUs.Buffer, wchars * sizeof(WCHAR))) {
                 for (ULONG i = 0; i < wchars; i++) {
                     WCHAR w = wbuf[i];
@@ -4112,6 +4123,13 @@ static VOID WfpRetryThread(PVOID Context) {
         DbgPrint("[SyscallLogger] WFP retry #%ld: 0x%08X\n", attempts, s);
         if (NT_SUCCESS(s)) {
             g_WfpRegistered = TRUE;
+            {
+                PSYSCALL_LOG_BUFFER lb = NangaAcquireRing();
+                if (lb) {
+                    InterlockedOr((volatile LONG*)&lb->DriverHealthFlags, (LONG)NANGA_HEALTH_WFP_OK);
+                    NangaReleaseRing();
+                }
+            }
             DbgPrint("[SyscallLogger] WFP registered on attempt %ld.\n", attempts);
             break;
         }
@@ -4568,5 +4586,20 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
             ZwClose(hThread);
         }
     }
-    DbgPrint("[SyscallLogger] [+] Process Tree Nanga Sensor Active.\n"); return STATUS_SUCCESS;
+    // Publish live sensor & SSDT hook health into the shared header so reader & UI
+    // immediately know if SSDT hooks, callbacks, or WFP failed to attach.
+    if (g_RingBuffer) {
+        PSYSCALL_LOG_BUFFER lb = (PSYSCALL_LOG_BUFFER)g_RingBuffer;
+        ULONG hFlags = 0;
+        if (g_SSDT) hFlags |= NANGA_HEALTH_SSDT_FOUND;
+        if (g_RegCallbackRegistered) hFlags |= NANGA_HEALTH_REG_OK;
+        if (g_ProcessNotifyRegistered) hFlags |= NANGA_HEALTH_PROC_OK;
+        if (g_ThreadNotifyRegistered) hFlags |= NANGA_HEALTH_THREAD_OK;
+        if (g_WfpRegistered) hFlags |= NANGA_HEALTH_WFP_OK;
+        InterlockedExchange(&lb->ActiveSsdtHooks, g_ActiveSsdtHooks);
+        InterlockedExchange(&lb->ExpectedSsdtHooks, g_ExpectedSsdtHooks);
+        InterlockedOr((volatile LONG*)&lb->DriverHealthFlags, (LONG)hFlags);
+    }
+    DbgPrint("[SyscallLogger] [+] Process Tree Nanga Sensor v3 Active (SSDT hooks: %ld/%ld).\n",
+             g_ActiveSsdtHooks, g_ExpectedSsdtHooks); return STATUS_SUCCESS;
 }

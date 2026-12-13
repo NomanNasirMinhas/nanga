@@ -28,7 +28,7 @@
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "tdh.lib")
 
-static_assert(sizeof(SYSCALL_LOG_ENTRY) == 920, "wire format drift");
+static_assert(sizeof(SYSCALL_LOG_ENTRY) == 1944, "wire format v3 drift");
 
 volatile BOOL g_KeepRunning = TRUE;
 static PSYSCALL_LOG_BUFFER g_LogBuf = NULL;
@@ -67,7 +67,8 @@ static BOOL     g_PcapEnabled     = TRUE;
 static BOOL     g_AutoAnalyze     = TRUE;
 static BOOL     g_CompressEnabled = TRUE;
 static uint64_t g_MaxDiskMb       = 512;
-FILE* g_RawJsonFile = NULL;
+FILE* g_RawJsonFile = NULL;      // Filtered replay output target (points to g_JsonFile during replay)
+FILE* g_AllRawJsonFile = NULL;   // Unfiltered raw JSONL containing ALL captured events (*_raw.jsonl)
 static std::string g_DumpDir;                              // C:\NangaData
 static std::unordered_map<DWORD, HANDLE> g_TargetHandles;  // pid -> PROCESS_VM_READ handle (cached)
 static CRITICAL_SECTION g_TargetHandlesLock;
@@ -508,6 +509,8 @@ static std::string PidLabel(DWORD pid) {
 
 static BOOL g_UserInjection = FALSE;
 static char g_AgentDllPath[MAX_PATH] = { 0 };
+static char g_AgentDll32Path[MAX_PATH] = { 0 };
+static DWORD g_Wow64LoadLibRva = 0;
 static std::set<DWORD> g_InjectedPids;
 // Count of InjectIntoPid failures per PID.  After 3 strikes we memoize the
 // PID into g_InjectedPids and tear down its orphan pipe — common when a
@@ -662,6 +665,94 @@ static BOOL IsSafeToInject(DWORD pid, const std::string& imageHint) {
     return TRUE;
 }
 
+// Parse PE32 export directory of C:\Windows\SysWOW64\kernel32.dll to obtain the
+// RVA of LoadLibraryA so our 64-bit reader can inject sheldon_agent32.dll into
+// 32-bit WoW64 processes without needing an external 32-bit helper executable.
+static DWORD ResolveSysWow64LoadLibraryARva() {
+    if (g_Wow64LoadLibRva) return g_Wow64LoadLibRva;
+    char path[MAX_PATH] = { 0 };
+    UINT n = GetSystemWow64DirectoryA(path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH - 16) return 0;
+    strcat_s(path, "\\kernel32.dll");
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0x400 || sz > 16 * 1024 * 1024) { fclose(f); return 0; }
+    std::vector<uint8_t> img((size_t)sz);
+    if (fread(img.data(), 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return 0; }
+    fclose(f);
+
+    auto rvaToOff = [&](DWORD rva) -> DWORD {
+        if (img.size() < sizeof(IMAGE_DOS_HEADER)) return 0;
+        auto* dos = (const IMAGE_DOS_HEADER*)img.data();
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS32) > img.size()) return 0;
+        auto* nt = (const IMAGE_NT_HEADERS32*)(img.data() + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+        auto* sec = IMAGE_FIRST_SECTION(nt);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+            if ((const uint8_t*)&sec[i + 1] > img.data() + img.size()) break;
+            DWORD va = sec[i].VirtualAddress;
+            DWORD vs = sec[i].Misc.VirtualSize ? sec[i].Misc.VirtualSize : sec[i].SizeOfRawData;
+            if (rva >= va && rva < va + vs) {
+                DWORD off = sec[i].PointerToRawData + (rva - va);
+                return off < img.size() ? off : 0;
+            }
+        }
+        return 0;
+    };
+
+    auto* dos = (const IMAGE_DOS_HEADER*)img.data();
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS32) > img.size()) return 0;
+    auto* nt = (const IMAGE_NT_HEADERS32*)(img.data() + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC) return 0;
+    DWORD expRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    DWORD expOff = rvaToOff(expRva);
+    if (!expOff || expOff + sizeof(IMAGE_EXPORT_DIRECTORY) > img.size()) return 0;
+    auto* exp = (const IMAGE_EXPORT_DIRECTORY*)(img.data() + expOff);
+    DWORD namesOff = rvaToOff(exp->AddressOfNames);
+    DWORD ordsOff  = rvaToOff(exp->AddressOfNameOrdinals);
+    DWORD funcsOff = rvaToOff(exp->AddressOfFunctions);
+    if (!namesOff || !ordsOff || !funcsOff) return 0;
+
+    const DWORD* names = (const DWORD*)(img.data() + namesOff);
+    const WORD*  ords  = (const WORD*)(img.data() + ordsOff);
+    const DWORD* funcs = (const DWORD*)(img.data() + funcsOff);
+    for (DWORD i = 0; i < exp->NumberOfNames; i++) {
+        if ((const uint8_t*)&names[i + 1] > img.data() + img.size()) break;
+        DWORD nOff = rvaToOff(names[i]);
+        if (!nOff || nOff + 13 > img.size()) continue;
+        if (strcmp((const char*)(img.data() + nOff), "LoadLibraryA") == 0) {
+            WORD ord = ords[i];
+            if (ord < exp->NumberOfFunctions && (const uint8_t*)&funcs[ord + 1] <= img.data() + img.size()) {
+                g_Wow64LoadLibRva = funcs[ord];
+                return g_Wow64LoadLibRva;
+            }
+        }
+    }
+    return 0;
+}
+
+static FARPROC ResolveRemoteWow64LoadLibraryA(HANDLE hProc) {
+    DWORD rva = ResolveSysWow64LoadLibraryARva();
+    if (!rva) return NULL;
+    HMODULE mods[256];
+    DWORD needed = 0;
+    if (!EnumProcessModulesEx(hProc, mods, sizeof(mods), &needed, LIST_MODULES_32BIT)) return NULL;
+    DWORD count = needed / sizeof(HMODULE);
+    if (count > 256) count = 256;
+    for (DWORD i = 0; i < count; i++) {
+        char baseName[64] = { 0 };
+        if (GetModuleBaseNameA(hProc, mods[i], baseName, sizeof(baseName)) > 0) {
+            if (_stricmp(baseName, "kernel32.dll") == 0) {
+                return (FARPROC)((ULONG_PTR)mods[i] + (ULONG_PTR)rva);
+            }
+        }
+    }
+    return NULL;
+}
+
 static BOOL InjectIntoPid(DWORD pid, const char* dllPath) {
     HANDLE h = OpenProcess(
         PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ |
@@ -669,44 +760,45 @@ static BOOL InjectIntoPid(DWORD pid, const char* dllPath) {
         FALSE, pid);
     if (!h) return FALSE;
 
-    // x64-only DLL — refuse WOW64 targets.
     BOOL isWow = FALSE;
+    const char* targetDll = dllPath;
+    FARPROC pLL = NULL;
     if (IsWow64Process(h, &isWow) && isWow) {
+        if (g_AgentDll32Path[0] == 0) {
+            CloseHandle(h);
+            return FALSE;
+        }
+        targetDll = g_AgentDll32Path;
+        pLL = ResolveRemoteWow64LoadLibraryA(h);
+    } else {
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        pLL = k32 ? GetProcAddress(k32, "LoadLibraryA") : NULL;
+    }
+    if (!pLL) {
         CloseHandle(h);
         return FALSE;
     }
 
     BOOL ok = FALSE;
-    SIZE_T n = strlen(dllPath) + 1;
+    SIZE_T n = strlen(targetDll) + 1;
     LPVOID rem = VirtualAllocEx(h, NULL, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (rem) {
         SIZE_T written = 0;
-        if (WriteProcessMemory(h, rem, dllPath, n, &written) && written == n) {
-            // kernel32.dll has the same base across all processes on a given
-            // boot (ASLR randomizes per-boot but is system-global for the
-            // session DLLs), so a local GetProcAddress works for the remote
-            // process too.
-            HMODULE k32 = GetModuleHandleA("kernel32.dll");
-            FARPROC pLL = k32 ? GetProcAddress(k32, "LoadLibraryA") : NULL;
-            if (pLL) {
-                HANDLE t = CreateRemoteThread(
-                    h, NULL, 0,
-                    (LPTHREAD_START_ROUTINE)pLL, rem, 0, NULL);
-                if (t) {
-                    // Poll in 100ms slices instead of one 5s blocking wait so
-                    // Ctrl+C unblocks shutdown promptly even when many PIDs
-                    // are failing back-to-back.
-                    DWORD waited = 0;
-                    while (waited < 5000 && g_KeepRunning) {
-                        if (WaitForSingleObject(t, 100) == WAIT_OBJECT_0) break;
-                        waited += 100;
-                    }
-                    DWORD code = 0;
-                    if (GetExitCodeThread(t, &code) && code != 0 && code != STILL_ACTIVE) {
-                        ok = TRUE;
-                    }
-                    CloseHandle(t);
+        if (WriteProcessMemory(h, rem, targetDll, n, &written) && written == n) {
+            HANDLE t = CreateRemoteThread(
+                h, NULL, 0,
+                (LPTHREAD_START_ROUTINE)pLL, rem, 0, NULL);
+            if (t) {
+                DWORD waited = 0;
+                while (waited < 5000 && g_KeepRunning) {
+                    if (WaitForSingleObject(t, 100) == WAIT_OBJECT_0) break;
+                    waited += 100;
                 }
+                DWORD code = 0;
+                if (GetExitCodeThread(t, &code) && code != 0 && code != STILL_ACTIVE) {
+                    ok = TRUE;
+                }
+                CloseHandle(t);
             }
         }
         VirtualFreeEx(h, rem, 0, MEM_RELEASE);
@@ -845,23 +937,30 @@ static void EmitAgentFrame(AgentSession* sess,
     uli.LowPart = ft.dwLowDateTime;
     uli.HighPart = ft.dwHighDateTime;
 
-    // Common prefix
-    fprintf(g_JsonFile,
+    // Build single atomic JSONL line so both filtered and unfiltered raw logs stay identical.
+    std::string line;
+    line.reserve(256 + payload.size() * 2);
+    char hdrBuf[512];
+    snprintf(hdrBuf, sizeof(hdrBuf),
         "{\"timestamp\":%llu,\"pid\":%lu,\"image\":\"%s\","
         "\"category\":\"AGENT\",\"event\":\"%s\"",
         (unsigned long long)uli.QuadPart,
         (unsigned long)pid,
         EscapeJsonStr(image).c_str(),
         event);
+    line += hdrBuf;
 
     // stream_id + seq (every stream-y event), plus host when known.
     if (AgentEventIsStream(hdr.event)) {
-        fprintf(g_JsonFile, ",\"stream_id\":\"0x%016llx\",\"seq\":%llu",
+        char streamBuf[128];
+        snprintf(streamBuf, sizeof(streamBuf), ",\"stream_id\":\"0x%016llx\",\"seq\":%llu",
                 (unsigned long long)hdr.stream_id,
                 (unsigned long long)hdr.seq);
+        line += streamBuf;
         if (!hostFromMap.empty()) {
-            fprintf(g_JsonFile, ",\"host\":\"%s\"",
-                    EscapeJsonStr(hostFromMap).c_str());
+            line += ",\"host\":\"";
+            line += EscapeJsonStr(hostFromMap);
+            line += "\"";
         }
     }
 
@@ -872,28 +971,40 @@ static void EmitAgentFrame(AgentSession* sess,
         // and reconstruct the full byte stream by sorting on (stream_id, seq).
         std::string hex;
         HexEncode(payload.data(), payload.size(), hex);
-        fprintf(g_JsonFile, ",\"bytes_len\":%zu,\"data\":\"%s\",\"payload\":\"%s\"",
-                payload.size(), hex.c_str(),
-                EscapeJsonStr(hostFromMap).c_str());
+        char lenBuf[64];
+        snprintf(lenBuf, sizeof(lenBuf), ",\"bytes_len\":%zu,\"data\":\"", payload.size());
+        line += lenBuf;
+        line += hex;
+        line += "\",\"payload\":\"";
+        line += EscapeJsonStr(hostFromMap);
+        line += "\"";
     } else if (hdr.event == AGENT_EV_DLL_LOAD ||
                hdr.event == AGENT_EV_PROC_SPAWN ||
                hdr.event == AGENT_EV_DNS_QUERY) {
         // ASCII/UTF-8 string — pass through JSON escaping.
         std::string s((const char*)payload.data(), payload.size());
         std::string esc = EscapeJsonStr(s);
-        fprintf(g_JsonFile, ",\"data\":\"%s\",\"payload\":\"%s\"",
-                esc.c_str(), esc.c_str());
+        line += ",\"data\":\"";
+        line += esc;
+        line += "\",\"payload\":\"";
+        line += esc;
+        line += "\"";
     } else if (hdr.event == AGENT_EV_TLS_HOST) {
         // Also emit "payload" alongside "host" for uniform indexing.
-        fprintf(g_JsonFile, ",\"payload\":\"%s\"",
-                EscapeJsonStr(hostFromMap).c_str());
+        line += ",\"payload\":\"";
+        line += EscapeJsonStr(hostFromMap);
+        line += "\"";
     } else {
-        fprintf(g_JsonFile, ",\"payload\":\"\"");
+        line += ",\"payload\":\"\"";
     }
     // AGENT_ONLINE: empty payload.
+    line += "}\n";
 
-    fputs("}\n", g_JsonFile);
+    fwrite(line.data(), 1, line.size(), g_JsonFile);
     fflush(g_JsonFile);
+    if (g_AllRawJsonFile) {
+        fwrite(line.data(), 1, line.size(), g_AllRawJsonFile);
+    }
     LeaveCriticalSection(&g_JsonLock);
 
     // Increment per-session frame counters (outside lock).
@@ -1501,6 +1612,19 @@ static VOID WINAPI EtwTiEventCallback(PEVENT_RECORD ev) {
             eventName, ssn, scope,
             paramsJson.c_str(), escapedPayload);
         fflush(g_JsonFile);
+        if (g_AllRawJsonFile) {
+            fprintf(g_AllRawJsonFile,
+                "{\"timestamp\":%I64d,\"pid\":%lu,\"image\":\"%s\",\"ppid\":%lu,\"parent_image\":\"%s\","
+                "\"tid\":%lu,\"target_pid\":%lu,\"target_image\":\"%s\","
+                "\"category\":\"etw-ti\",\"event\":\"%s\",\"ssn\":%lu,\"scope\":\"%s\","
+                "\"params\":%s,\"returns\":{},"
+                "\"payload\":\"%s\"}\n",
+                ev->EventHeader.TimeStamp.QuadPart, srcPid, EscapeJsonStr(image).c_str(),
+                parentPid, parentName.c_str(),
+                srcTid, targetPid, targetImage.c_str(),
+                eventName, ssn, scope,
+                paramsJson.c_str(), escapedPayload);
+        }
     }
 
     LeaveCriticalSection(&g_JsonLock);
@@ -2700,8 +2824,8 @@ static std::string DecodeParams(const SYSCALL_LOG_ENTRY& e, const char* api) {
     return buf;
 }
 
-void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
-    BOOL doConsole = g_Verbose;
+void ProcessEntry(PSYSCALL_LOG_ENTRY e, BOOL emitFiltered = TRUE) {
+    BOOL doConsole = g_Verbose && emitFiltered;
     // Extract the direct-syscall flag before any SSN comparisons.
     // Bit 31 of the SSN field is set by the driver when the user-mode RIP
     // is outside ntdll.dll (indicating a direct/indirect syscall invocation).
@@ -3098,7 +3222,7 @@ void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
         }
     }
 
-    if (g_RawJsonFile && e->SSN != 0) {
+    if ((g_RawJsonFile || g_AllRawJsonFile) && e->SSN != 0) {
         std::string parentName;
         if (e->ParentProcessId) {
             auto pit = g_procs.find(e->ParentProcessId);
@@ -3139,8 +3263,8 @@ void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
         std::string paramsJson  = BuildParamsJson(*e, eventName, category, rawPayload);
         std::string returnsJson = BuildReturnsJson(*e, eventName);
 
-        // Export WFP packets to PCAPNG if enabled
-        if (g_PcapEnabled && e->SSN >= 0x4E01 && e->SSN <= 0x4E08) {
+        // Export WFP packets to PCAPNG if enabled (filtered target events or EDR mode)
+        if (emitFiltered && g_PcapEnabled && e->SSN >= 0x4E01 && e->SSN <= 0x4E08) {
             g_PcapWriter.WriteWfpEvent(*e, eventName, image);
         }
 
@@ -3156,7 +3280,7 @@ void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
                  strstr((const char*)e->DataPayload, "\\unpacked_") ||
                  strstr((const char*)e->DataPayload, "\\deleted_"))) {
                 dumpFile = std::string((const char*)e->DataPayload);
-            } else if (g_Map_NtWriteVM && e->SSN == g_Map_NtWriteVM) {
+            } else if (emitFiltered && g_Map_NtWriteVM && e->SSN == g_Map_NtWriteVM) {
                 ULONG64 sz = e->Returns.NumberOfBytesWritten ? e->Returns.NumberOfBytesWritten : e->Param4;
                 DWORD pid = e->TargetProcessId ? e->TargetProcessId : e->ProcessId;
                 dumpFile = DumpWrittenMemory(pid, e->Param2, sz, e->Timestamp.QuadPart, "writevm");
@@ -3260,21 +3384,36 @@ void ProcessEntry(PSYSCALL_LOG_ENTRY e) {
         const char* directInteractFrag = direct ? ",\"direct\":true" : ",\"direct\":false";
 
         EnterCriticalSection(&g_JsonLock);
-        fprintf(g_RawJsonFile,
-            "{\"timestamp\":%I64d,\"pid\":%lu,\"image\":\"%s\",\"ppid\":%lu,\"parent_image\":\"%s\","
-            "\"tid\":%lu,\"target_pid\":%lu,\"target_image\":\"%s\","
-            "\"category\":\"%s\",\"event\":\"%s\",\"ssn\":%lu,\"scope\":\"%s\","
-            "\"params\":%s,\"returns\":%s,"
-            "\"payload\":\"%s\"%s%s%s%s}\n",
-            e->Timestamp.QuadPart, e->ProcessId, image.c_str(), e->ParentProcessId, parentName.c_str(),
-            e->ThreadId, e->TargetProcessId, targetImage.c_str(),
-            category, eventName, savedSSN, scope,
-            paramsJson.c_str(), returnsJson.c_str(),
-            escapedPayload, dumpFrag.c_str(), directFrag.c_str(),
-            writtenDataFrag.c_str(), directInteractFrag);
+        if (emitFiltered && g_RawJsonFile) {
+            fprintf(g_RawJsonFile,
+                "{\"timestamp\":%I64d,\"pid\":%lu,\"image\":\"%s\",\"ppid\":%lu,\"parent_image\":\"%s\","
+                "\"tid\":%lu,\"target_pid\":%lu,\"target_image\":\"%s\","
+                "\"category\":\"%s\",\"event\":\"%s\",\"ssn\":%lu,\"scope\":\"%s\","
+                "\"params\":%s,\"returns\":%s,"
+                "\"payload\":\"%s\"%s%s%s%s}\n",
+                e->Timestamp.QuadPart, e->ProcessId, image.c_str(), e->ParentProcessId, parentName.c_str(),
+                e->ThreadId, e->TargetProcessId, targetImage.c_str(),
+                category, eventName, savedSSN, scope,
+                paramsJson.c_str(), returnsJson.c_str(),
+                escapedPayload, dumpFrag.c_str(), directFrag.c_str(),
+                writtenDataFrag.c_str(), directInteractFrag);
+        }
+        if (g_AllRawJsonFile) {
+            fprintf(g_AllRawJsonFile,
+                "{\"timestamp\":%I64d,\"pid\":%lu,\"image\":\"%s\",\"ppid\":%lu,\"parent_image\":\"%s\","
+                "\"tid\":%lu,\"target_pid\":%lu,\"target_image\":\"%s\","
+                "\"category\":\"%s\",\"event\":\"%s\",\"ssn\":%lu,\"scope\":\"%s\","
+                "\"params\":%s,\"returns\":%s,"
+                "\"payload\":\"%s\"%s%s%s%s}\n",
+                e->Timestamp.QuadPart, e->ProcessId, image.c_str(), e->ParentProcessId, parentName.c_str(),
+                e->ThreadId, e->TargetProcessId, targetImage.c_str(),
+                category, eventName, savedSSN, scope,
+                paramsJson.c_str(), returnsJson.c_str(),
+                escapedPayload, dumpFrag.c_str(), directFrag.c_str(),
+                writtenDataFrag.c_str(), directInteractFrag);
+        }
         // No per-event fflush — the 16 MB libc buffer absorbs bursts and writes
-        // in large chunks. Stop-time fclose flushes anything remaining before
-        // the filter pass reads it back.
+        // in large chunks. Stop-time fclose flushes everything cleanly.
         LeaveCriticalSection(&g_JsonLock);
     }
     // Restore original SSN (with flags) in case caller inspects e after this
@@ -3531,6 +3670,63 @@ static DWORD WINAPI DrainThread(LPVOID lpParam) {
                         }
                     }
                 }
+
+                // Rate-limited live event tail stream for desktop UI (max ~40 events/sec,
+                // prioritizing target-chain or high-signal events so pipe never stalls).
+                if (g_UiChannel.IsConnected() && rawSSN != 0) {
+                    static ULONGLONG s_lastTailWin = 0;
+                    static int s_tailSentInWin = 0;
+                    ULONGLONG nowTick = GetTickCount64();
+                    if (nowTick - s_lastTailWin >= 250) {
+                        s_lastTailWin = nowTick;
+                        s_tailSentInWin = 0;
+                    }
+                    if (s_tailSentInWin < 10) {
+                        bool relevantPid = (g_EdrMode != FALSE) || (g_UiRootPid == 0);
+                        if (!relevantPid && g_UiLiveLockInit) {
+                            EnterCriticalSection(&g_UiLiveLock);
+                            relevantPid = (g_UiLiveTreePids.count(e.ProcessId) > 0 ||
+                                           g_UiLiveActivePids.count(e.ProcessId) > 0);
+                            LeaveCriticalSection(&g_UiLiveLock);
+                        }
+                        bool highSignal = (rawSSN == 0x888 || rawSSN == 0x889 ||
+                                           (rawSSN >= 0x4E01 && rawSSN <= 0x4E04) ||
+                                           (rawSSN >= SSN_DRIVER_MIN && rawSSN <= SSN_DRIVER_MAX) ||
+                                           rawSSN == 0xF02 || rawSSN == 0xF0A ||
+                                           (e.TargetProcessId > 4 && e.TargetProcessId != e.ProcessId) ||
+                                           e.WrittenDataLen > 0 ||
+                                           (rawSSN == 0x999 && (e.Param1 == 20 || e.Param1 == 1)));
+                        if (relevantPid && (highSignal || s_tailSentInWin < 4)) {
+                            const char* catStr = "KERNEL";
+                            const char* evStr  = GetApiName(rawSSN);
+                            if (rawSSN == 0x888) { catStr = "PROCESS"; evStr = "ProcessCreate"; }
+                            else if (rawSSN == 0x889) { catStr = "PROCESS"; evStr = "ProcessExit"; }
+                            else if (rawSSN == 0x777) { catStr = "THREAD"; evStr = "ThreadCreate"; }
+                            else if (rawSSN == 0x999) { catStr = "REGISTRY"; evStr = (e.Param1 == 20 || e.Param1 == 1) ? "RegSetValue" : "RegQuery"; }
+                            else if (rawSSN >= 0xF01 && rawSSN <= 0xF0A) {
+                                catStr = "FILE_SYSTEM";
+                                if (rawSSN == 0xF01) evStr = "NtCreateFile";
+                                else if (rawSSN == 0xF02) evStr = "NtWriteFile";
+                                else if (rawSSN == 0xF03) evStr = "NtSetInformationFile";
+                                else if (rawSSN == 0xF0A) evStr = "FileDeleteSnapshot";
+                                else evStr = "FileOp";
+                            } else if (rawSSN >= 0x4E01 && rawSSN <= 0x4E0E) {
+                                catStr = "NETWORK"; evStr = (rawSSN <= 0x4E02) ? "Connect" : "NetPacket";
+                            } else if (rawSSN >= SSN_DRIVER_MIN && rawSSN <= SSN_DRIVER_MAX) {
+                                catStr = "DRIVER"; evStr = "DriverAudit";
+                            }
+                            std::string plStr;
+                            if (rawSSN < 0x4E01 || rawSSN > 0x4E0E) {
+                                plStr.assign((const char*)e.DataPayload, strnlen((const char*)e.DataPayload, MAX_PAYLOAD));
+                            }
+                            g_UiChannel.SendLiveEvent(
+                                e.Timestamp.QuadPart, e.ProcessId, e.TargetProcessId,
+                                ImageBytesToString(e.ImageName), ImageBytesToString(e.TargetImageName),
+                                catStr, evStr, plStr, e.WrittenDataLen > 0);
+                            s_tailSentInWin++;
+                        }
+                    }
+                }
             }
             InterlockedExchangeAdd64(&g_TotalDrainedEvents, (LONG64)batch.size());
 
@@ -3597,6 +3793,8 @@ static void PrintUsage() {
     printf("  --de-elevate                    Spawn -s target at Medium integrity (desktop shell token)\n");
     printf("  --stop-event <Global\\Name>      Win32 named event to trigger graceful stop (GUI mode)\n");
     printf("  --ui-pipe <\\\\.\\pipe\\Name>       Named pipe for NDJSON live telemetry (GUI mode)\n");
+    printf("  --replay-nbin <dir_or_nbin>     Offline replay .nbin archive(s) -> *_raw.jsonl (no driver needed)\n");
+    printf("  --filter-pids <p1,p2,...>       With --replay-nbin: also emit *_filtered.jsonl for these PIDs + children\n");
     printf("  -v, --verbose                   Enable verbose console output\n");
     printf("Output is written to C:\\NangaData\\<run>\\\n");
 }
@@ -3637,6 +3835,166 @@ static std::string BasenameFromCmdline(const std::string& cmd) {
     return first;
 }
 
+static int RunOfflineNbinReplay(const std::string& targetPath, const std::string& filterPidsCsv) {
+    SetConsoleOutputCP(CP_UTF8);
+    InitializeSSNMap();
+    InitializeCriticalSection(&g_JsonLock);
+
+    std::vector<std::string> segments;
+    std::string baseDir;
+    std::string baseStem;
+
+    DWORD attr = GetFileAttributesA(targetPath.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        printf("[!] --replay-nbin target not found: %s\n", targetPath.c_str());
+        DeleteCriticalSection(&g_JsonLock);
+        return 1;
+    }
+
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+        baseDir = targetPath;
+        while (!baseDir.empty() && (baseDir.back() == '\\' || baseDir.back() == '/')) baseDir.pop_back();
+        WIN32_FIND_DATAA fd;
+        HANDLE hFind = FindFirstFileA((baseDir + "\\*.nbin").c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                    segments.push_back(baseDir + "\\" + fd.cFileName);
+                }
+            } while (FindNextFileA(hFind, &fd));
+            FindClose(hFind);
+        }
+        std::sort(segments.begin(), segments.end());
+    } else {
+        segments.push_back(targetPath);
+        size_t sl = targetPath.find_last_of("\\/");
+        baseDir = (sl != std::string::npos) ? targetPath.substr(0, sl) : ".";
+    }
+
+    if (segments.empty()) {
+        printf("[!] No .nbin segment files found at: %s\n", targetPath.c_str());
+        DeleteCriticalSection(&g_JsonLock);
+        return 1;
+    }
+
+    // Derive base stem from first segment (strip ".segNNN.nbin" and ".jsonl")
+    {
+        std::string first = segments[0];
+        size_t sl = first.find_last_of("\\/");
+        std::string fn = (sl != std::string::npos) ? first.substr(sl + 1) : first;
+        size_t segPos = fn.find(".seg");
+        if (segPos != std::string::npos) fn.resize(segPos);
+        if (fn.size() >= 6 && fn.compare(fn.size() - 6, 6, ".jsonl") == 0) fn.resize(fn.size() - 6);
+        baseStem = baseDir + "\\" + fn;
+    }
+
+    // Seed g_procs from processes.json if present (lightweight line/token scan for pid + image)
+    {
+        FILE* pf = fopen((baseDir + "\\processes.json").c_str(), "rb");
+        if (pf) {
+            fseek(pf, 0, SEEK_END);
+            long sz = ftell(pf);
+            fseek(pf, 0, SEEK_SET);
+            if (sz > 0 && sz < 8 * 1024 * 1024) {
+                std::string txt((size_t)sz, '\0');
+                fread(&txt[0], 1, (size_t)sz, pf);
+                size_t p = 0;
+                while ((p = txt.find("\"pid\":", p)) != std::string::npos) {
+                    DWORD pid = (DWORD)strtoul(txt.c_str() + p + 6, NULL, 10);
+                    size_t imgP = txt.find("\"image\":", p);
+                    size_t endObj = txt.find('}', p);
+                    if (pid > 0 && imgP != std::string::npos && (endObj == std::string::npos || imgP < endObj)) {
+                        size_t q1 = txt.find('"', imgP + 8);
+                        size_t q2 = (q1 != std::string::npos) ? txt.find('"', q1 + 1) : std::string::npos;
+                        if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
+                            std::string name = txt.substr(q1 + 1, q2 - q1 - 1);
+                            ProcInfo& info = g_procs[pid];
+                            info.name = name;
+                        }
+                    }
+                    p += 6;
+                }
+            }
+            fclose(pf);
+        }
+    }
+
+    // Parse optional --filter-pids CSV
+    std::unordered_set<ULONG> filterPids;
+    bool doFiltered = !filterPidsCsv.empty();
+    if (doFiltered) {
+        size_t pos = 0;
+        while (pos < filterPidsCsv.size()) {
+            size_t comma = filterPidsCsv.find(',', pos);
+            std::string tok = (comma == std::string::npos) ? filterPidsCsv.substr(pos) : filterPidsCsv.substr(pos, comma - pos);
+            ULONG p = (ULONG)strtoul(tok.c_str(), NULL, 10);
+            if (p > 0) filterPids.insert(p);
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+        g_TargetChain.clear();
+        for (ULONG p : filterPids) g_TargetChain.insert(p);
+    }
+
+    std::string rawOutPath = baseStem + "_raw.jsonl";
+    g_AllRawJsonFile = fopen(rawOutPath.c_str(), "w");
+    if (!g_AllRawJsonFile) {
+        printf("[!] Failed to open %s for writing.\n", rawOutPath.c_str());
+        DeleteCriticalSection(&g_JsonLock);
+        return 1;
+    }
+    setvbuf(g_AllRawJsonFile, NULL, _IOFBF, 16 * 1024 * 1024);
+
+    std::string filtOutPath = baseStem + "_filtered.jsonl";
+    if (doFiltered) {
+        g_JsonFile = fopen(filtOutPath.c_str(), "w");
+        if (g_JsonFile) {
+            setvbuf(g_JsonFile, NULL, _IOFBF, 16 * 1024 * 1024);
+            g_RawJsonFile = g_JsonFile;
+        }
+    }
+
+    g_PcapEnabled = FALSE;
+    unsigned __int64 totalEntries = 0, rawWritten = 0, filtWritten = 0;
+    ReplayNangaSegments(segments, [&](SYSCALL_LOG_ENTRY& rec, uint64_t /*logicalId*/) {
+        totalEntries++;
+        if (rec.SSN == 0) return;
+        ULONG recRawSSN = rec.SSN & ~SSN_ALL_FLAGS_MASK;
+        if (recRawSSN == 0x888 && doFiltered) {
+            DWORD parentPid = (DWORD)rec.Param2;
+            DWORD childPid  = (DWORD)rec.Param1;
+            if (filterPids.count(parentPid)) {
+                filterPids.insert(childPid);
+                g_TargetChain.insert(childPid);
+            }
+        }
+        BOOL isDriverAudit = (recRawSSN >= SSN_DRIVER_MIN && recRawSSN <= SSN_DRIVER_MAX)
+                          || ((rec.SSN & SSN_FLAG_DRIVER_ORIGIN) != 0);
+        BOOL isWfpNoPid = (recRawSSN >= 0x4E09 && recRawSSN <= 0x4E0E);
+        BOOL isValidPid = (isWfpNoPid || isDriverAudit)
+            ? TRUE : (rec.ProcessId > 0 && rec.ProcessId < 0x00100000);
+        if (!isValidPid || rec.SSN == 0xFFFFFFFF || rec.SSN == 0xCCCCCCCC) return;
+
+        BOOL keepFilt = doFiltered && (filterPids.count(rec.ProcessId) || isDriverAudit);
+        ProcessEntry(&rec, keepFilt);
+        rawWritten++;
+        if (keepFilt) filtWritten++;
+    });
+
+    g_RawJsonFile = NULL;
+    if (g_AllRawJsonFile) { fclose(g_AllRawJsonFile); g_AllRawJsonFile = NULL; }
+    if (g_JsonFile) { fclose(g_JsonFile); g_JsonFile = NULL; }
+    DeleteCriticalSection(&g_JsonLock);
+
+    printf("[+] Offline .nbin replay complete: %I64u raw events written (from %I64u archived in %zu segment(s))\n",
+           rawWritten, totalEntries, segments.size());
+    printf("[+] Raw JSONL: %s\n", rawOutPath.c_str());
+    if (doFiltered) {
+        printf("[+] Filtered JSONL (%I64u events): %s\n", filtWritten, filtOutPath.c_str());
+    }
+    return 0;
+}
+
 int main(int argc, char* argv[]) {
     BOOL verboseMode = FALSE;
     BOOL lowLayers = FALSE;
@@ -3654,6 +4012,8 @@ int main(int argc, char* argv[]) {
     std::string driverName;
     std::string stopEventName;
     std::string uiPipeName;
+    std::string replayNbinTarget;
+    std::string replayFilterPids;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
@@ -3686,6 +4046,10 @@ int main(int argc, char* argv[]) {
             stopEventName = argv[++i];
         } else if (strcmp(argv[i], "--ui-pipe") == 0 && i + 1 < argc) {
             uiPipeName = argv[++i];
+        } else if (strcmp(argv[i], "--replay-nbin") == 0 && i + 1 < argc) {
+            replayNbinTarget = argv[++i];
+        } else if (strcmp(argv[i], "--filter-pids") == 0 && i + 1 < argc) {
+            replayFilterPids = argv[++i];
         } else if (strcmp(argv[i], "--max-disk-mb") == 0 && i + 1 < argc) {
             g_MaxDiskMb = (uint64_t)_strtoui64(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--categories") == 0 && i + 1 < argc) {
@@ -3714,6 +4078,10 @@ int main(int argc, char* argv[]) {
         } else {
             targetPid = (ULONG)atoi(argv[i]);
         }
+    }
+
+    if (!replayNbinTarget.empty()) {
+        return RunOfflineNbinReplay(replayNbinTarget, replayFilterPids);
     }
 
     if (driverName.empty() && !spawnMode && !g_EdrMode && targetPid == 0) { PrintUsage(); return 1; }
@@ -3753,6 +4121,19 @@ int main(int argc, char* argv[]) {
             if (slash) {
                 size_t room = MAX_PATH - (slash + 1 - g_AgentDllPath);
                 strncpy_s(slash + 1, room, "sheldon_agent.dll", _TRUNCATE);
+                // Also locate optional 32-bit WoW64 agent DLL alongside reader.exe
+                strncpy_s(g_AgentDll32Path, MAX_PATH, g_AgentDllPath, _TRUNCATE);
+                char* sl32 = strrchr(g_AgentDll32Path, '\\');
+                if (sl32) {
+                    size_t r32 = MAX_PATH - (sl32 + 1 - g_AgentDll32Path);
+                    strncpy_s(sl32 + 1, r32, "sheldon_agent32.dll", _TRUNCATE);
+                }
+                if (GetFileAttributesA(g_AgentDll32Path) == INVALID_FILE_ATTRIBUTES) {
+                    g_AgentDll32Path[0] = 0;
+                } else {
+                    ResolveSysWow64LoadLibraryARva();
+                    printf("[i] WoW64 agent DLL path: %s\n", g_AgentDll32Path);
+                }
             }
             if (GetFileAttributesA(g_AgentDllPath) == INVALID_FILE_ATTRIBUTES) {
                 printf("[!] -i: %s not found; injection disabled\n", g_AgentDllPath);
@@ -3832,6 +4213,14 @@ int main(int argc, char* argv[]) {
         UnmapViewOfFile(buf); CloseHandle(hSection); return 1;
     }
     g_LogBuf = buf;
+    printf("[+] Kernel sensor v%lu ready: SSDT hooks %ld/%ld | health=0x%02lX\n",
+           (unsigned long)buf->Version,
+           (long)buf->ActiveSsdtHooks,
+           (long)buf->ExpectedSsdtHooks,
+           (unsigned long)buf->DriverHealthFlags);
+    if (buf->ExpectedSsdtHooks > 0 && buf->ActiveSsdtHooks == 0) {
+        printf("[!] WARNING: 0 SSDT hooks active! Run 'Nanga_Manager.ps1 ConfigureSsns' and restart Nanga_Core.\n");
+    }
 
     // Configure kernel-side filter policy before enabling capture
     if (lowLayers) categoryMask |= NANGA_CAT_NETWORK_LOW;
@@ -3976,11 +4365,31 @@ int main(int argc, char* argv[]) {
         }
         UnmapViewOfFile(buf); CloseHandle(hSection); return 1;
     }
+    setvbuf(g_JsonFile, NULL, _IOFBF, 16 * 1024 * 1024);
+
+    // Derive unfiltered raw JSONL path (<base>_raw.jsonl) so all captured events
+    // across every process are always preserved alongside the filtered target JSONL.
+    std::string rawJsonFilenameStr(filename);
+    if (rawJsonFilenameStr.size() >= 6 &&
+        rawJsonFilenameStr.compare(rawJsonFilenameStr.size() - 6, 6, ".jsonl") == 0) {
+        rawJsonFilenameStr.insert(rawJsonFilenameStr.size() - 6, "_raw");
+    } else {
+        rawJsonFilenameStr += "_raw.jsonl";
+    }
+    if (!g_EdrMode) {
+        g_AllRawJsonFile = fopen(rawJsonFilenameStr.c_str(), "w");
+        if (g_AllRawJsonFile) {
+            setvbuf(g_AllRawJsonFile, NULL, _IOFBF, 16 * 1024 * 1024);
+        } else {
+            printf("[!] Warning: failed to create unfiltered raw log file: %s\n", rawJsonFilenameStr.c_str());
+        }
+    }
 
     // Open rotating LZ4-compressed binary archive, live detector, and PCAPNG writer.
     snprintf(rawFilename, sizeof(rawFilename), "%s", filename);
     if (!g_BinWriter.Open(rawFilename, g_MaxDiskMb, g_CompressEnabled != FALSE)) {
         printf("[!] Failed to create compressed binary archive: %s\n", rawFilename);
+        if (g_AllRawJsonFile) { fclose(g_AllRawJsonFile); g_AllRawJsonFile = NULL; }
         fclose(g_JsonFile); g_JsonFile = NULL;
         if (spawnMode) {
             TerminateProcess(pi.hProcess, 1);
@@ -3997,7 +4406,7 @@ int main(int argc, char* argv[]) {
         g_Map_NtSetCtx, g_Map_NtResume, g_Map_NtUnmapView,
         g_Map_NtLoadDrv, g_Map_NtAdjustPrivToken, g_Map_NtImpersonateAnonToken,
         g_Map_NtSetInfoToken, g_Map_NtSetInfoThread, g_Map_NtSetInfoProcess,
-        g_Map_NtOpenSection);
+        g_Map_NtOpenSection, g_Map_NtTerminateProcess, g_Map_NtCreateNamedPipe);
     if (g_PcapEnabled) {
         g_PcapWriter.Open(g_DumpDir + "\\capture.pcapng");
     }
@@ -4466,7 +4875,7 @@ int main(int argc, char* argv[]) {
         g_TargetChain.clear();
         if (!g_EdrMode) g_TargetChain.insert(targetPid);
 
-        unsigned __int64 totalEntries = 0, keptEntries = 0, incompleteEntries = 0;
+        unsigned __int64 totalEntries = 0, keptEntries = 0, rawEntries = 0, incompleteEntries = 0;
 
         ULONG dedup_lastSsn = 0, dedup_lastPid = 0;
         ULONG64 dedup_lastP1=0, dedup_lastP2=0, dedup_lastP3=0;
@@ -4495,7 +4904,8 @@ int main(int argc, char* argv[]) {
                 (recRawSSN >= SSN_DRIVER_MIN && recRawSSN <= SSN_DRIVER_MAX)
                 || ((rec.SSN & SSN_FLAG_DRIVER_ORIGIN) != 0);
 
-            if (!g_EdrMode && !trackedSnapshot.count(rec.ProcessId) && !isDriverAuditEvent) return;
+            BOOL keepInFiltered = g_EdrMode || trackedSnapshot.count(rec.ProcessId) || isDriverAuditEvent;
+            if (!keepInFiltered && !g_AllRawJsonFile) return;
 
             BOOL isWfpNoPid = (recRawSSN >= 0x4E09 && recRawSSN <= 0x4E0E);
             BOOL isValidPid = (isWfpNoPid || isDriverAuditEvent)
@@ -4517,15 +4927,16 @@ int main(int argc, char* argv[]) {
             dedup_lastP3 = rec.Param3; dedup_lastP4 = rec.Param4;
             dedup_lastP5 = rec.Param5; dedup_lastTs = rec.Timestamp.QuadPart;
 
-            ProcessEntry(&rec);
-            keptEntries++;
+            ProcessEntry(&rec, keepInFiltered);
+            rawEntries++;
+            if (keepInFiltered) keptEntries++;
         });
         g_RawJsonFile = NULL;
 
         double ratio = g_BinWriter.TotalDiskBytes() > 0
             ? (double)g_BinWriter.TotalRawBytes() / (double)g_BinWriter.TotalDiskBytes() : 1.0;
-        printf("[+] Replay: %I64u / %I64u entries kept (archive: %.1f MB -> %.1f MB, %.1fx compression)\n",
-               keptEntries, totalEntries,
+        printf("[+] Replay: %I64u filtered / %I64u raw written (out of %I64u archived, archive: %.1f MB -> %.1f MB, %.1fx compression)\n",
+               keptEntries, rawEntries, totalEntries,
                g_BinWriter.TotalRawBytes() / (1024.0 * 1024.0),
                g_BinWriter.TotalDiskBytes() / (1024.0 * 1024.0),
                ratio);
@@ -4627,10 +5038,22 @@ int main(int argc, char* argv[]) {
     g_ProcEnricher.Close();
 
     if (g_JsonFile) { fclose(g_JsonFile); g_JsonFile = NULL; }
+    if (g_AllRawJsonFile) {
+        fclose(g_AllRawJsonFile);
+        g_AllRawJsonFile = NULL;
+    } else if (g_EdrMode) {
+        // In EDR mode the primary JSONL already holds all captured events; create a
+        // zero-cost hardlink for *_raw.jsonl so the file layout is always consistent.
+        DeleteFileA(rawJsonFilenameStr.c_str());
+        CreateHardLinkA(rawJsonFilenameStr.c_str(), filename, NULL);
+    }
     if (spawnMode && pi.hProcess) { CloseHandle(pi.hProcess); pi.hProcess = NULL; }
     DeleteCriticalSection(&g_JsonLock);
 
     printf("[+] Log saved to: %s\n", filename);
+    if (GetFileAttributesA(rawJsonFilenameStr.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        printf("[+] Raw JSONL (all captured events): %s\n", rawJsonFilenameStr.c_str());
+    }
     if (g_AutoAnalyze) {
         // Locate nanga_analyze.py next to reader.exe or in parent repo dirs.
         char exePath[MAX_PATH] = { 0 };

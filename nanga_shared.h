@@ -1,26 +1,34 @@
 #ifndef NANGA_SHARED_H
 #define NANGA_SHARED_H
 
-// Shared wire format v2 between driver.c, driver_audit.c, minifilter.c, and reader.cpp.
+// Shared wire format v3 between driver.c, driver_audit.c, minifilter.c, and reader.cpp.
 // Types (LARGE_INTEGER, ULONG, ULONG64, UCHAR) are provided by the
 // including translation unit (ntifs.h / fltKernel.h / windows.h).
 
 #define NANGA_SHARED_MAGIC    0x4E414E47UL  // 'NANG'
-#define NANGA_SHARED_VERSION  2UL
+#define NANGA_SHARED_VERSION  3UL
 
-// Per-CPU lock-free ring buffer lanes: 16 cache-line-isolated lanes x 4096 slots
-// = 65,536 total slots (~60 MB). Eliminates cross-core WriteIndex cache-line
+// Per-CPU lock-free ring buffer lanes: 16 cache-line-isolated lanes x 2048 slots
+// = 32,768 total slots (~63.7 MB). Eliminates cross-core WriteIndex cache-line
 // contention while keeping O(1) wait-free claiming legal at DISPATCH_LEVEL.
 #define RING_CPU_LANES        16
-#define PER_CPU_RING_SIZE     4096          // must be power of two
+#define PER_CPU_RING_SIZE     2048          // must be power of two
 #define RING_BUFFER_SIZE      (RING_CPU_LANES * PER_CPU_RING_SIZE)
 
-#define MAX_PAYLOAD           256
-#define MAX_WRITTEN_DATA      256
+#define MAX_PAYLOAD           512           // full Windows/NT file & registry paths
+#define MAX_WRITTEN_DATA      1024          // 1 KB inline written payload capture
 #define MAX_TRACKED_PIDS      2048
 #define MAX_IMAGE_NAME        16            // EPROCESS->ImageFileName is 15 + NUL
 #define MAX_STACK_FRAMES      6             // top user-mode return addresses
 #define MAX_EXCLUDED_IMAGES   32            // kernel-side image denylist
+
+// Live driver health bitmask exposed in SYSCALL_LOG_BUFFER.DriverHealthFlags
+#define NANGA_HEALTH_SSDT_FOUND    (1UL << 0)
+#define NANGA_HEALTH_REG_OK        (1UL << 1)
+#define NANGA_HEALTH_PROC_OK       (1UL << 2)
+#define NANGA_HEALTH_THREAD_OK     (1UL << 3)
+#define NANGA_HEALTH_WFP_OK        (1UL << 4)
+#define NANGA_HEALTH_MINIFILTER_OK (1UL << 5)
 
 // SSN high-bit telemetry flags (real NT SSNs are 0..0xFFF; synthetic <= 0xFFFF).
 #define SSN_FLAG_DIRECT_SYSCALL   0x80000000UL  // user RIP outside ntdll.dll
@@ -145,10 +153,10 @@ typedef struct _SYSCALL_LOG_ENTRY {
     UCHAR          EntryFlags;                     // 185  ENTRY_FLAG_*
     USHORT         WrittenDataLen;                 // 186  0..MAX_WRITTEN_DATA
     ULONG          Reserved0;                      // 188  8-byte alignment padding
-    UCHAR          DataPayload[MAX_PAYLOAD];       // 192
-    UCHAR          WrittenData[MAX_WRITTEN_DATA];  // 448
-    SYSCALL_RETURNS Returns;                       // 704  (216 bytes)
-} SYSCALL_LOG_ENTRY, *PSYSCALL_LOG_ENTRY;          // 920 bytes total
+    UCHAR          DataPayload[MAX_PAYLOAD];       // 192 (512 bytes)
+    UCHAR          WrittenData[MAX_WRITTEN_DATA];  // 704 (1024 bytes)
+    SYSCALL_RETURNS Returns;                       // 1728 (216 bytes)
+} SYSCALL_LOG_ENTRY, *PSYSCALL_LOG_ENTRY;          // 1944 bytes total
 
 // Cross-platform compile-time size guard.
 #if defined(__cplusplus)
@@ -159,7 +167,7 @@ typedef struct _SYSCALL_LOG_ENTRY {
   #define NANGA_STATIC_ASSERT(expr, msg) _Static_assert(expr, msg)
 #endif
 
-NANGA_STATIC_ASSERT(sizeof(SYSCALL_LOG_ENTRY) == 920, "SYSCALL_LOG_ENTRY layout drift");
+NANGA_STATIC_ASSERT(sizeof(SYSCALL_LOG_ENTRY) == 1944, "SYSCALL_LOG_ENTRY layout drift");
 
 // Cache-line-isolated per-CPU ring lane.
 typedef struct _CPU_RING_BUFFER {
@@ -179,11 +187,15 @@ typedef struct _NANGA_FILTER_POLICY {
 } NANGA_FILTER_POLICY, *PNANGA_FILTER_POLICY;
 
 typedef struct _SYSCALL_LOG_BUFFER {
-    ULONG          Magic;                          // NANGA_SHARED_MAGIC
-    ULONG          Version;                        // NANGA_SHARED_VERSION
-    ULONG          LaneCount;                      // RING_CPU_LANES
-    ULONG          SlotsPerLane;                   // PER_CPU_RING_SIZE
-    LARGE_INTEGER  QpcFrequency;                   // kernel KeQueryPerformanceCounter frequency
+    ULONG          Magic;                          //  0  NANGA_SHARED_MAGIC
+    ULONG          Version;                        //  4  NANGA_SHARED_VERSION (3)
+    ULONG          LaneCount;                      //  8  RING_CPU_LANES
+    ULONG          SlotsPerLane;                   // 12  PER_CPU_RING_SIZE
+    volatile LONG  ActiveSsdtHooks;                // 16  successfully installed SSDT hooks
+    volatile LONG  ExpectedSsdtHooks;              // 20  attempted SSDT hooks
+    volatile ULONG DriverHealthFlags;              // 24  NANGA_HEALTH_* bitmask
+    ULONG          HeaderReserved0;                // 28  8-byte alignment padding
+    LARGE_INTEGER  QpcFrequency;                   // 32  kernel KeQueryPerformanceCounter frequency
     volatile LONG  PidCount;
     volatile ULONG TrackedPids[MAX_TRACKED_PIDS];
     volatile LONG  EnableLowLayers;                // legacy mirror of NANGA_CAT_NETWORK_LOW

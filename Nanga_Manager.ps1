@@ -161,6 +161,18 @@ if ($Command -in @("Build", "All")) {
             Copy-Item -Force $src (Join-Path $dst "sheldon_agent.dll")
             Write-Host "[+] sheldon_agent.dll staged at $dst" -ForegroundColor Cyan
         }
+        Push-Location (Join-Path $PWD "agent-dll")
+        cargo build --release --target i686-pc-windows-msvc
+        $exit32 = $LASTEXITCODE
+        Pop-Location
+        if ($exit32 -eq 0) {
+            $src32 = Join-Path $PWD "agent-dll\target\i686-pc-windows-msvc\release\sheldon_agent.dll"
+            $dst = Join-Path $PWD "reader\x64\Release"
+            Copy-Item -Force $src32 (Join-Path $dst "sheldon_agent32.dll")
+            Write-Host "[+] sheldon_agent32.dll (WoW64) staged at $dst" -ForegroundColor Cyan
+        } else {
+            Write-Host "[!] 32-bit WoW64 agent build skipped (install target: rustup target add i686-pc-windows-msvc)" -ForegroundColor Yellow
+        }
     }
 }
 
@@ -397,7 +409,11 @@ public static class NangaSsn {
             $miss++
         }
     }
-    Write-Host "[+] Wrote $ok SSN override(s); $miss not found." -ForegroundColor Green
+    $osBuild = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue).CurrentBuildNumber
+    if ($osBuild) {
+        Set-ItemProperty -Path $regPath -Name "OsBuild" -Value ([string]$osBuild) -Type String
+    }
+    Write-Host "[+] Wrote $ok SSN override(s); $miss not found (OsBuild=$osBuild)." -ForegroundColor Green
     Write-Host "[i] Reload the driver (Nanga_Manager.ps1 Stop; Start) to pick up the new SSNs." -ForegroundColor Cyan
 }
 

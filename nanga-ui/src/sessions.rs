@@ -48,6 +48,12 @@ pub struct EventQuery {
     pub remote_only: bool,
     #[serde(default)]
     pub data_only: bool,
+    #[serde(default)]
+    pub use_raw: bool,
+    #[serde(default)]
+    pub ts_min: Option<i64>,
+    #[serde(default)]
+    pub ts_max: Option<i64>,
     pub limit: i64,
     pub offset: i64,
 }
@@ -196,10 +202,34 @@ pub fn load_session_bundle(run_dir: &str) -> Result<Value, String> {
     }
 
     let process_graph = build_process_graph(run_dir, &processes, &alerts);
-    let jsonl_files: Vec<String> = find_session_jsonls(run_dir)
-        .into_iter()
+    let jsonl_paths = find_session_jsonls(run_dir);
+    let raw_jsonl_paths = find_raw_jsonls(run_dir);
+    let jsonl_files: Vec<String> = jsonl_paths
+        .iter()
         .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
         .collect();
+    let jsonl_path = jsonl_paths
+        .first()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let raw_jsonl_path = raw_jsonl_paths
+        .first()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let has_nbin = fs::read_dir(dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(".nbin")
+            })
+        })
+        .unwrap_or(false);
+
+    let notes = load_session_notes(run_dir).unwrap_or_else(|_| json!({"session_note": "", "bookmarks": []}));
 
     Ok(json!({
         "run_dir": run_dir,
@@ -210,7 +240,12 @@ pub fn load_session_bundle(run_dir: &str) -> Result<Value, String> {
         "http_streams": http_streams,
         "alerts": alerts,
         "dumps": dumps,
+        "notes": notes,
         "jsonl_files": jsonl_files,
+        "jsonl_path": jsonl_path,
+        "raw_jsonl_path": raw_jsonl_path,
+        "has_raw_jsonl": !raw_jsonl_path.is_empty(),
+        "has_nbin": has_nbin,
         "has_db": dir.join("session.db").is_file(),
         "has_pcap": dir.join("capture.pcapng").is_file(),
         "has_report": dir.join("report.html").is_file(),
@@ -228,6 +263,24 @@ fn find_session_jsonls(run_dir: &str) -> Vec<PathBuf> {
             }
             let name = ent.file_name().to_string_lossy().to_string();
             if name.ends_with(".jsonl") && name != "alerts.jsonl" && !name.ends_with("_raw.jsonl") {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn find_raw_jsonls(run_dir: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(run_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.ends_with("_raw.jsonl") {
                 out.push(p);
             }
         }
@@ -1207,7 +1260,175 @@ fn db_has_v2_events_schema(conn: &Connection) -> bool {
     cols.iter().any(|c| c == "raw_json") && cols.iter().any(|c| c == "written_data")
 }
 
-fn query_events_from_jsonl(q: &EventQuery, jsonls: &[PathBuf]) -> Result<EventPage, String> {
+fn db_has_fts5(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events_fts' LIMIT 1",
+        [],
+        |_| Ok(true),
+    )
+    .unwrap_or(false)
+}
+
+/// Convert a clean user search string into an FTS5 prefix-match expression if safe,
+/// or return None to fall back to LIKE (for paths with backslashes, hex strings, etc.).
+fn build_fts5_query(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.contains('\\') || s.contains('/') || s.contains(':') || s.contains('"') || s.contains('*') {
+        return None;
+    }
+    let tokens: Vec<String> = s
+        .split_whitespace()
+        .filter(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-'))
+        .map(|t| format!("\"{}\"*", t))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
+    }
+}
+
+/// Lazily build (or reuse) an indexed SQLite + FTS5 cache `<run_dir>/raw_session.db`
+/// from `*_raw.jsonl` so subsequent Raw (All Captured) queries run in milliseconds.
+fn ensure_raw_session_db(run_dir: &str, raw_jsonls: &[PathBuf]) -> Result<Connection, String> {
+    let db_path = Path::new(run_dir).join("raw_session.db");
+    let newest_raw = raw_jsonls
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok().and_then(|m| m.modified().ok()))
+        .max();
+    let db_fresh = if db_path.is_file() {
+        match (fs::metadata(&db_path).ok().and_then(|m| m.modified().ok()), newest_raw) {
+            (Some(dm), Some(rm)) => dm >= rm,
+            (Some(_), None) => true,
+            _ => false,
+        }
+    } else {
+        false
+    };
+
+    if db_fresh {
+        if let Ok(c) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            if db_has_v2_events_schema(&c) {
+                return Ok(c);
+            }
+        }
+    }
+
+    let tmp_path = Path::new(run_dir).join("raw_session.db.tmp");
+    let _ = fs::remove_file(&tmp_path);
+    let mut conn = Connection::open(&tmp_path)
+        .map_err(|e| format!("Failed to create raw_session.db: {}", e))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = OFF;
+         PRAGMA synchronous = OFF;
+         CREATE TABLE events (
+            line_no INTEGER PRIMARY KEY, timestamp INTEGER, pid INTEGER, ppid INTEGER, tid INTEGER,
+            target_pid INTEGER, image TEXT, parent_image TEXT, target_image TEXT, category TEXT,
+            event TEXT, ssn INTEGER, scope TEXT, direct INTEGER, direct_syscall INTEGER,
+            indirect_syscall INTEGER, unbacked_caller INTEGER, driver_origin INTEGER, ppid_spoofed INTEGER,
+            real_creator_pid INTEGER, wow64 INTEGER, user_rip TEXT, payload TEXT, params_json TEXT,
+            returns_json TEXT, status TEXT, status_name TEXT, written_data TEXT, written_data_text TEXT,
+            agent_data TEXT, stream_id TEXT, host TEXT, bytes_len INTEGER, dump_file TEXT,
+            call_stack_json TEXT, has_payload INTEGER, raw_json TEXT
+         );",
+    )
+    .map_err(|e| format!("raw_session.db schema error: {}", e))?;
+
+    {
+        let tx = conn.transaction().map_err(|e| format!("tx error: {}", e))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                )
+                .map_err(|e| format!("prepare error: {}", e))?;
+            let mut line_no: i64 = 0;
+            for jp in raw_jsonls {
+                let f = match File::open(jp) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
+                let reader = BufReader::with_capacity(512 * 1024, f);
+                for line_res in reader.lines() {
+                    let raw = match line_res {
+                        Ok(l) => l,
+                        Err(_) => continue,
+                    };
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    line_no += 1;
+                    let row = match normalize_jsonl_record(line_no, trimmed) {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let _ = stmt.execute(rusqlite::params![
+                        line_no,
+                        row["timestamp"].as_i64().unwrap_or(0),
+                        row["pid"].as_i64().unwrap_or(0),
+                        row["ppid"].as_i64().unwrap_or(0),
+                        row["tid"].as_i64().unwrap_or(0),
+                        row["target_pid"].as_i64().unwrap_or(0),
+                        row["image"].as_str().unwrap_or(""),
+                        row["parent_image"].as_str().unwrap_or(""),
+                        row["target_image"].as_str().unwrap_or(""),
+                        row["category"].as_str().unwrap_or(""),
+                        row["event"].as_str().unwrap_or(""),
+                        row["ssn"].as_i64().unwrap_or(0),
+                        row["scope"].as_str().unwrap_or("local"),
+                        row["direct"].as_bool().unwrap_or(false) as i64,
+                        row["direct_syscall"].as_bool().unwrap_or(false) as i64,
+                        row["indirect_syscall"].as_bool().unwrap_or(false) as i64,
+                        row["unbacked_caller"].as_bool().unwrap_or(false) as i64,
+                        row["driver_origin"].as_bool().unwrap_or(false) as i64,
+                        row["ppid_spoofed"].as_bool().unwrap_or(false) as i64,
+                        row["real_creator_pid"].as_i64().unwrap_or(0),
+                        row["wow64"].as_bool().unwrap_or(false) as i64,
+                        row["user_rip"].as_str().unwrap_or(""),
+                        row["payload"].as_str().unwrap_or(""),
+                        row["params_json"].as_str().unwrap_or(""),
+                        row["returns_json"].as_str().unwrap_or(""),
+                        row["status"].as_str().unwrap_or(""),
+                        row["status_name"].as_str().unwrap_or(""),
+                        row["written_data"].as_str().unwrap_or(""),
+                        row["written_data_text"].as_str().unwrap_or(""),
+                        row["agent_data"].as_str().unwrap_or(""),
+                        row["stream_id"].as_str().unwrap_or(""),
+                        row["host"].as_str().unwrap_or(""),
+                        row["bytes_len"].as_i64().unwrap_or(0),
+                        row["dump_file"].as_str().unwrap_or(""),
+                        row["call_stack_json"].as_str().unwrap_or(""),
+                        row["has_payload"].as_bool().unwrap_or(false) as i64,
+                        trimmed,
+                    ]);
+                }
+            }
+        }
+        tx.commit().map_err(|e| format!("commit error: {}", e))?;
+    }
+
+    let _ = conn.execute_batch(
+        "CREATE INDEX idx_raw_pid ON events(pid);
+         CREATE INDEX idx_raw_cat ON events(category);
+         CREATE INDEX idx_raw_ev ON events(event);
+         CREATE INDEX idx_raw_tpid ON events(target_pid);
+         CREATE INDEX idx_raw_ts ON events(timestamp);
+         CREATE VIRTUAL TABLE events_fts USING fts5(
+            event, image, target_image, payload, params_json, returns_json,
+            written_data_text, host, dump_file,
+            content='events', content_rowid='line_no'
+         );
+         INSERT INTO events_fts(events_fts) VALUES('rebuild');",
+    );
+    drop(conn);
+    let _ = fs::remove_file(&db_path);
+    fs::rename(&tmp_path, &db_path).map_err(|e| format!("rename raw_session.db failed: {}", e))?;
+    Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("Failed to open raw_session.db: {}", e))
+}
+
+fn query_events_from_jsonl(q: &EventQuery, jsonls: &[PathBuf], source_label: &str) -> Result<EventPage, String> {
     let cat_filter = q
         .category
         .as_deref()
@@ -1312,6 +1533,16 @@ fn query_events_from_jsonl(q: &EventQuery, jsonls: &[PathBuf]) -> Result<EventPa
             if q.data_only && !row["has_data"].as_bool().unwrap_or(false) {
                 continue;
             }
+            if let Some(tmin) = q.ts_min {
+                if row["timestamp"].as_i64().unwrap_or(0) < tmin {
+                    continue;
+                }
+            }
+            if let Some(tmax) = q.ts_max {
+                if row["timestamp"].as_i64().unwrap_or(0) > tmax {
+                    continue;
+                }
+            }
             if let Some(ref slc) = search_lc {
                 let hay = row["raw_json"].as_str().unwrap_or("").to_lowercase();
                 let wtxt = row["written_data_text"].as_str().unwrap_or("").to_lowercase();
@@ -1331,24 +1562,42 @@ fn query_events_from_jsonl(q: &EventQuery, jsonls: &[PathBuf]) -> Result<EventPa
     Ok(EventPage {
         total,
         rows,
-        source: "jsonl".into(),
+        source: source_label.into(),
     })
 }
 
 pub fn query_events(q: EventQuery) -> Result<EventPage, String> {
-    let jsonls = find_session_jsonls(&q.run_dir);
-    let conn_opt = open_readonly_db(&q.run_dir).ok();
-    let use_v2_sqlite = conn_opt.as_ref().map(db_has_v2_events_schema).unwrap_or(false);
-
-    // Prefer v2 SQLite (indexed + lossless); otherwise prefer direct lossless JSONL streaming!
-    if !use_v2_sqlite && !jsonls.is_empty() {
-        return query_events_from_jsonl(&q, &jsonls);
-    }
-
-    let conn = match conn_opt {
-        Some(c) => c,
-        None => return Err("No session.db or .jsonl event log found in this session.".into()),
+    let mut source_tag = "sqlite";
+    let conn = if q.use_raw {
+        let raw_jsonls = find_raw_jsonls(&q.run_dir);
+        if !raw_jsonls.is_empty() {
+            source_tag = "raw_sqlite";
+            match ensure_raw_session_db(&q.run_dir, &raw_jsonls) {
+                Ok(c) => c,
+                Err(_) => return query_events_from_jsonl(&q, &raw_jsonls, "raw_jsonl"),
+            }
+        } else {
+            let fallback = find_session_jsonls(&q.run_dir);
+            if !fallback.is_empty() {
+                return query_events_from_jsonl(&q, &fallback, "jsonl");
+            }
+            return Err("No *_raw.jsonl or .jsonl file found in this session.".into());
+        }
+    } else {
+        let jsonls = find_session_jsonls(&q.run_dir);
+        let conn_opt = open_readonly_db(&q.run_dir).ok();
+        let use_v2 = conn_opt.as_ref().map(db_has_v2_events_schema).unwrap_or(false);
+        if !use_v2 && !jsonls.is_empty() {
+            return query_events_from_jsonl(&q, &jsonls, "jsonl");
+        }
+        match conn_opt {
+            Some(c) => c,
+            None => return Err("No session.db or .jsonl event log found in this session.".into()),
+        }
     };
+
+    let use_v2_sqlite = db_has_v2_events_schema(&conn);
+    let has_fts = use_v2_sqlite && db_has_fts5(&conn);
 
     let mut clauses: Vec<String> = Vec::new();
     let mut vals: Vec<SqlVal> = Vec::new();
@@ -1417,16 +1666,36 @@ pub fn query_events(q: EventQuery) -> Result<EventPage, String> {
     if q.data_only && use_v2_sqlite {
         clauses.push("(written_data != '' OR agent_data != '' OR dump_file != '')".into());
     }
+    if let Some(tmin) = q.ts_min {
+        clauses.push("timestamp >= ?".into());
+        vals.push(SqlVal::Integer(tmin));
+    }
+    if let Some(tmax) = q.ts_max {
+        clauses.push("timestamp <= ?".into());
+        vals.push(SqlVal::Integer(tmax));
+    }
     if let Some(ref s) = q.search {
         let s = s.trim();
         if !s.is_empty() {
-            let pat = format!("%{}%", s);
-            if use_v2_sqlite {
+            if has_fts {
+                if let Some(fts_q) = build_fts5_query(s) {
+                    clauses.push("line_no IN (SELECT rowid FROM events_fts WHERE events_fts MATCH ?)".into());
+                    vals.push(SqlVal::Text(fts_q));
+                } else {
+                    let pat = format!("%{}%", s);
+                    clauses.push("(event LIKE ? OR image LIKE ? OR target_image LIKE ? OR payload LIKE ? OR params_json LIKE ? OR returns_json LIKE ? OR written_data LIKE ? OR written_data_text LIKE ? OR dump_file LIKE ? OR host LIKE ? OR raw_json LIKE ?)".into());
+                    for _ in 0..11 {
+                        vals.push(SqlVal::Text(pat.clone()));
+                    }
+                }
+            } else if use_v2_sqlite {
+                let pat = format!("%{}%", s);
                 clauses.push("(event LIKE ? OR image LIKE ? OR target_image LIKE ? OR payload LIKE ? OR params_json LIKE ? OR returns_json LIKE ? OR written_data LIKE ? OR written_data_text LIKE ? OR dump_file LIKE ? OR host LIKE ? OR raw_json LIKE ?)".into());
                 for _ in 0..11 {
                     vals.push(SqlVal::Text(pat.clone()));
                 }
             } else {
+                let pat = format!("%{}%", s);
                 clauses.push("(event LIKE ? OR image LIKE ? OR target_image LIKE ? OR payload LIKE ? OR params_json LIKE ?)".into());
                 for _ in 0..5 {
                     vals.push(SqlVal::Text(pat.clone()));
@@ -1518,7 +1787,7 @@ pub fn query_events(q: EventQuery) -> Result<EventPage, String> {
         return Ok(EventPage {
             total,
             rows,
-            source: "sqlite".into(),
+            source: source_tag.into(),
         });
     }
 
@@ -1690,6 +1959,159 @@ pub fn reanalyze_session(run_dir: &str) -> Result<String, String> {
     }
 }
 
+pub fn replay_nbin_session(run_dir: &str, filter_pids: Option<Vec<u32>>) -> Result<String, String> {
+    let reader = find_repo_and_bin("reader.exe")
+        .ok_or_else(|| "reader.exe not found.".to_string())?;
+    let mut args = vec!["--replay-nbin".to_string(), run_dir.to_string()];
+    if let Some(pids) = filter_pids {
+        let clean: Vec<String> = pids.into_iter().filter(|&p| p > 0).map(|p| p.to_string()).collect();
+        if !clean.is_empty() {
+            args.push("--filter-pids".into());
+            args.push(clean.join(","));
+        }
+    }
+    let out = Command::new(&reader)
+        .args(&args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed to invoke reader.exe: {}", e))?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.status.success() {
+        Ok(text.trim().to_string())
+    } else {
+        Err(text.trim().to_string())
+    }
+}
+
+pub fn load_session_notes(run_dir: &str) -> Result<Value, String> {
+    let p = Path::new(run_dir).join("notes.json");
+    if !p.is_file() {
+        return Ok(json!({ "session_note": "", "bookmarks": [] }));
+    }
+    let txt = fs::read_to_string(&p).map_err(|e| format!("Failed to read notes.json: {}", e))?;
+    serde_json::from_str(&txt).map_err(|e| format!("Invalid notes.json: {}", e))
+}
+
+pub fn save_session_notes(run_dir: &str, notes: Value) -> Result<(), String> {
+    let dir = Path::new(run_dir);
+    if !dir.is_dir() {
+        return Err(format!("Session directory does not exist: {}", run_dir));
+    }
+    let pretty = serde_json::to_string_pretty(&notes).map_err(|e| format!("Serialize error: {}", e))?;
+    fs::write(dir.join("notes.json"), pretty).map_err(|e| format!("Failed to write notes.json: {}", e))
+}
+
+fn diff_sets(a: &BTreeSet<String>, b: &BTreeSet<String>) -> Value {
+    let only_a: Vec<String> = a.difference(b).cloned().collect();
+    let only_b: Vec<String> = b.difference(a).cloned().collect();
+    let common: Vec<String> = a.intersection(b).cloned().collect();
+    json!({ "only_a": only_a, "only_b": only_b, "common": common })
+}
+
+fn collect_session_sets(run_dir: &str) -> Result<(Value, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>, BTreeSet<String>), String> {
+    let b = load_session_bundle(run_dir)?;
+    let sum = &b["summary"];
+    let g = &b["process_graph"];
+    let name = Path::new(run_dir)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| run_dir.to_string());
+    let meta = json!({
+        "name": name,
+        "run_dir": run_dir,
+        "verdict": sum.get("verdict").and_then(|v| v.as_str()).unwrap_or("UNANALYZED"),
+        "risk_score": sum.get("risk_score").and_then(|v| v.as_i64()).unwrap_or(0),
+        "total_events": sum.get("total_events").or_else(|| g.get("total_events")).and_then(|v| v.as_i64()).unwrap_or(0),
+        "process_count": g.get("nodes").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+        "alert_count": b.get("alerts").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
+    });
+
+    let mut procs = BTreeSet::new();
+    if let Some(arr) = g.get("nodes").and_then(|v| v.as_array()) {
+        for n in arr {
+            let img = n.get("image").and_then(|v| v.as_str()).unwrap_or("");
+            let role = n.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if !img.is_empty() {
+                procs.insert(format!("{} [{}]", img, role));
+            }
+        }
+    }
+
+    let mut files_w = BTreeSet::new();
+    let mut files_d = BTreeSet::new();
+    let mut reg_set = BTreeSet::new();
+    if let Some(ad) = sum.get("artifact_diff") {
+        if let Some(obj) = ad.get("files_written").and_then(|v| v.as_object()) {
+            for k in obj.keys() { files_w.insert(k.clone()); }
+        }
+        if let Some(obj) = ad.get("files_deleted").and_then(|v| v.as_object()) {
+            for k in obj.keys() { files_d.insert(k.clone()); }
+        }
+        if let Some(obj) = ad.get("registry_set").and_then(|v| v.as_object()) {
+            for k in obj.keys() { reg_set.insert(k.clone()); }
+        }
+    }
+
+    let mut domains = BTreeSet::new();
+    let mut ips = BTreeSet::new();
+    if let Some(iocs) = b.get("iocs") {
+        if let Some(arr) = iocs.get("domains").and_then(|v| v.as_array()) {
+            for d in arr {
+                if let Some(val) = d.get("value").and_then(|v| v.as_str()) { domains.insert(val.to_string()); }
+            }
+        }
+        if let Some(arr) = iocs.get("ips").and_then(|v| v.as_array()) {
+            for ip in arr {
+                let addr = ip.get("ip").and_then(|v| v.as_str()).unwrap_or("");
+                let port = ip.get("port").and_then(|v| v.as_i64()).unwrap_or(0);
+                let proto = ip.get("proto").and_then(|v| v.as_str()).unwrap_or("");
+                if !addr.is_empty() { ips.insert(format!("{}:{} ({})", addr, port, proto)); }
+            }
+        }
+    }
+
+    let mut mitre = BTreeSet::new();
+    if let Some(obj) = sum.get("mitre_attack").and_then(|v| v.as_object()) {
+        for (tid, info) in obj {
+            let nm = info.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            mitre.insert(format!("{} — {}", tid, nm));
+        }
+    }
+
+    let mut alerts = BTreeSet::new();
+    if let Some(arr) = b.get("alerts").and_then(|v| v.as_array()) {
+        for a in arr {
+            let sev = a.get("severity").and_then(|v| v.as_str()).unwrap_or("");
+            let rule = a.get("rule").and_then(|v| v.as_str()).unwrap_or("");
+            let img = a.get("image").and_then(|v| v.as_str()).unwrap_or("");
+            if !rule.is_empty() { alerts.insert(format!("[{}] {} ({})", sev, rule, img)); }
+        }
+    }
+
+    Ok((meta, procs, files_w, files_d, reg_set, domains, ips, mitre, alerts))
+}
+
+pub fn compare_sessions(run_dir_a: &str, run_dir_b: &str) -> Result<Value, String> {
+    let (ma, pa, fwa, fda, ra, da, ia, mta, aa) = collect_session_sets(run_dir_a)?;
+    let (mb, pb, fwb, fdb, rb, db, ib, mtb, ab) = collect_session_sets(run_dir_b)?;
+    Ok(json!({
+        "session_a": ma,
+        "session_b": mb,
+        "processes": diff_sets(&pa, &pb),
+        "files_written": diff_sets(&fwa, &fwb),
+        "files_deleted": diff_sets(&fda, &fdb),
+        "registry_set": diff_sets(&ra, &rb),
+        "domains": diff_sets(&da, &db),
+        "ips": diff_sets(&ia, &ib),
+        "mitre": diff_sets(&mta, &mtb),
+        "alerts": diff_sets(&aa, &ab),
+    }))
+}
+
 pub fn delete_session(run_dir: &str) -> Result<(), String> {
     let canon_root = PathBuf::from(NANGA_DATA_ROOT)
         .canonicalize()
@@ -1747,6 +2169,9 @@ mod tests {
             evasion_only: false,
             remote_only: false,
             data_only: false,
+            use_raw: false,
+            ts_min: None,
+            ts_max: None,
             limit: 50,
             offset: 0,
         })
@@ -1767,6 +2192,9 @@ mod tests {
             evasion_only: true,
             remote_only: false,
             data_only: false,
+            use_raw: false,
+            ts_min: None,
+            ts_max: None,
             limit: 50,
             offset: 0,
         })
@@ -1796,9 +2224,13 @@ mod tests {
             r#"{"timestamp":130,"pid":2000,"image":"child.exe","ppid":1000,"parent_image":"loader.exe","tid":2001,"target_pid":0,"target_image":"","category":"NETWORK","event":"ConnectV4","ssn":19969,"scope":"local","params":{"RemoteAddress":"198.51.100.10","RemotePort":"443","Protocol":"TCP"},"returns":{"status":"0x0","status_name":"STATUS_SUCCESS"},"payload":"","direct":false}"#,
         ];
         fs::write(&jsonl, lines.join("\n") + "\n").unwrap();
+        let raw_jsonl = dir.join("1000_test_raw.jsonl");
+        let extra_raw = r#"{"timestamp":140,"pid":9999,"image":"services.exe","ppid":500,"parent_image":"wininit.exe","tid":9991,"target_pid":0,"target_image":"","category":"REGISTRY","event":"RegNtPreSetValueKey","ssn":2457,"scope":"local","params":{"Type":"4"},"returns":{"status":"0x0","status_name":"STATUS_SUCCESS"},"payload":"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Services\\TestSvc\\Start","written_data":"04000000","direct":false}"#;
+        fs::write(&raw_jsonl, lines.join("\n") + "\n" + extra_raw + "\n").unwrap();
 
         let dir_s = dir.to_string_lossy().to_string();
         let bundle = load_session_bundle(&dir_s).expect("load_session_bundle on JSONL-only dir failed");
+        assert_eq!(bundle["has_raw_jsonl"], true);
         let g = &bundle["process_graph"];
         assert_eq!(g["source"], "jsonl");
         assert_eq!(g["nodes"].as_array().unwrap().len(), 3);
@@ -1819,6 +2251,9 @@ mod tests {
             evasion_only: false,
             remote_only: false,
             data_only: true,
+            use_raw: false,
+            ts_min: None,
+            ts_max: None,
             limit: 50,
             offset: 0,
         })
@@ -1829,6 +2264,32 @@ mod tests {
         assert_eq!(data_page.rows[0]["dump_file"], "writevm_1000_to_3000.bin");
         assert!(data_page.rows[0]["returns_json"].as_str().unwrap().contains("NumberOfBytesWritten"));
         assert!(data_page.rows[0]["raw_json"].as_str().unwrap().contains("48656c6c6f205061796c6f616421"));
+
+        // Verify lazy cached raw_session.db + FTS5 search on *_raw.jsonl
+        let raw_page = query_events(EventQuery {
+            run_dir: dir_s.clone(),
+            category: None,
+            pid: None,
+            pair_src_pid: None,
+            pair_dst_pid: None,
+            resource_target: None,
+            event_name: None,
+            excluded_pids: None,
+            search: Some("TestSvc".into()),
+            evasion_only: false,
+            remote_only: false,
+            data_only: false,
+            use_raw: true,
+            ts_min: None,
+            ts_max: None,
+            limit: 50,
+            offset: 0,
+        })
+        .expect("raw_sqlite FTS5 query failed");
+        assert_eq!(raw_page.source, "raw_sqlite");
+        assert!(dir.join("raw_session.db").is_file());
+        assert_eq!(raw_page.total, 1);
+        assert_eq!(raw_page.rows[0]["image"], "services.exe");
 
         // Verify exact pair edge query (1000 -> 3000)
         let edge_page = query_events(EventQuery {
@@ -1844,12 +2305,28 @@ mod tests {
             evasion_only: false,
             remote_only: false,
             data_only: false,
+            use_raw: false,
+            ts_min: None,
+            ts_max: None,
             limit: 50,
             offset: 0,
         })
         .expect("pair query failed");
         assert_eq!(edge_page.total, 1);
         assert_eq!(edge_page.rows[0]["event"], "NtWriteVirtualMemory");
+
+        // Verify notes.json persistence & session compare
+        save_session_notes(&dir_s, json!({
+            "session_note": "Confirmed loader injection",
+            "bookmarks": [{"id": "b1", "kind": "event", "ref_id": "2", "title": "WriteVM", "tag": "injection", "note": "shellcode"}]
+        })).expect("save_session_notes failed");
+        let loaded_notes = load_session_notes(&dir_s).expect("load_session_notes failed");
+        assert_eq!(loaded_notes["session_note"], "Confirmed loader injection");
+        assert_eq!(loaded_notes["bookmarks"].as_array().unwrap().len(), 1);
+
+        let cmp = compare_sessions(&dir_s, &dir_s).expect("compare_sessions failed");
+        assert_eq!(cmp["processes"]["only_a"].as_array().unwrap().len(), 0);
+        assert_eq!(cmp["processes"]["common"].as_array().unwrap().len(), 3);
 
         let _ = fs::remove_dir_all(&dir);
     }

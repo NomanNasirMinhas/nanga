@@ -139,6 +139,24 @@ public:
         SendLine(s);
     }
 
+    void SendLiveEvent(LONGLONG ts, DWORD pid, DWORD targetPid,
+                       const std::string& image, const std::string& targetImage,
+                       const char* category, const char* eventName,
+                       const std::string& payload, bool hasData) {
+        if (!IsConnected()) return;
+        std::string pl = payload.size() > 160 ? payload.substr(0, 160) : payload;
+        std::string s = "{\"type\":\"event\",\"timestamp\":" + std::to_string(ts)
+            + ",\"pid\":" + std::to_string(pid)
+            + ",\"target_pid\":" + std::to_string(targetPid)
+            + ",\"image\":\"" + Esc(image)
+            + "\",\"target_image\":\"" + Esc(targetImage)
+            + "\",\"category\":\"" + Esc(category ? category : "")
+            + "\",\"event\":\"" + Esc(eventName ? eventName : "")
+            + "\",\"payload\":\"" + Esc(pl)
+            + "\",\"has_data\":" + (hasData ? "true" : "false") + "}";
+        SendLine(s);
+    }
+
     void SendLog(const std::string& msg) {
         if (!IsConnected()) return;
         SendLine("{\"type\":\"log\",\"msg\":\"" + Esc(msg) + "\"}");

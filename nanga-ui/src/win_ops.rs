@@ -12,7 +12,13 @@ use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Memory::{
+    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+};
 use windows_sys::Win32::System::ProcessStatus::{EnumDeviceDrivers, GetDeviceDriverBaseNameW};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+};
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
     StartServiceW, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
@@ -45,12 +51,111 @@ pub struct SystemHealth {
     pub testsigning: bool,
     pub core_driver: String,
     pub minifilter: String,
+    pub active_ssdt_hooks: i32,
+    pub expected_ssdt_hooks: i32,
+    pub driver_health_flags: u32,
+    pub wire_version: u32,
+    pub ssns_configured: bool,
     pub reader_found: bool,
     pub agent_found: bool,
+    pub agent32_found: bool,
     pub analyzer_found: bool,
     pub python_found: bool,
     pub reader_path: String,
     pub free_disk_gb: f64,
+}
+
+#[repr(C, packed)]
+struct SharedLogHeaderV3 {
+    magic: u32,
+    version: u32,
+    lane_count: u32,
+    slots_per_lane: u32,
+    active_ssdt_hooks: i32,
+    expected_ssdt_hooks: i32,
+    driver_health_flags: u32,
+    reserved0: u32,
+}
+
+fn read_live_driver_health() -> (i32, i32, u32, u32) {
+    unsafe {
+        let name = to_wide("Global\\SyscallLog");
+        let hmap = OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr());
+        if hmap.is_null() {
+            return (0, 0, 0, 0);
+        }
+        let view = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, 64);
+        if view.Value.is_null() {
+            CloseHandle(hmap);
+            return (0, 0, 0, 0);
+        }
+        let hdr = std::ptr::read_unaligned(view.Value as *const SharedLogHeaderV3);
+        UnmapViewOfFile(view);
+        CloseHandle(hmap);
+        if hdr.magic != 0x4E414E47 {
+            return (0, 0, 0, 0);
+        }
+        if hdr.version >= 3 {
+            (hdr.active_ssdt_hooks, hdr.expected_ssdt_hooks, hdr.driver_health_flags, hdr.version)
+        } else {
+            (0, 0, 0, hdr.version)
+        }
+    }
+}
+
+fn read_reg_string(subkey: &str, value_name: &str) -> Option<String> {
+    unsafe {
+        let wk = to_wide(subkey);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, wk.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let wv = to_wide(value_name);
+        let mut ty: u32 = 0;
+        let mut buf = [0u16; 256];
+        let mut cb: u32 = (buf.len() * 2) as u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            wv.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            buf.as_mut_ptr() as *mut u8,
+            &mut cb,
+        );
+        RegCloseKey(hkey);
+        if rc != 0 || cb < 2 {
+            return None;
+        }
+        let wlen = (cb as usize / 2).min(buf.len());
+        Some(from_wide_buf(&buf[..wlen]).trim().to_string())
+    }
+}
+
+fn ssns_up_to_date() -> bool {
+    let cur_build = read_reg_string(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber")
+        .unwrap_or_default();
+    let stored = read_reg_string(r"SYSTEM\CurrentControlSet\Services\Nanga_Core\Parameters\Ssns", "OsBuild");
+    match stored {
+        Some(b) if !cur_build.is_empty() => b == cur_build,
+        Some(b) => !b.is_empty(),
+        None => {
+            // Check if at least ZwOpenProcess override exists
+            unsafe {
+                let wk = to_wide(r"SYSTEM\CurrentControlSet\Services\Nanga_Core\Parameters\Ssns");
+                let mut hkey: HKEY = std::ptr::null_mut();
+                if RegOpenKeyExW(HKEY_LOCAL_MACHINE, wk.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+                    return false;
+                }
+                let wv = to_wide("ZwOpenProcess");
+                let mut ty: u32 = 0;
+                let mut val: u32 = 0;
+                let mut cb: u32 = 4;
+                let rc = RegQueryValueExW(hkey, wv.as_ptr(), std::ptr::null_mut(), &mut ty, &mut val as *mut u32 as *mut u8, &mut cb);
+                RegCloseKey(hkey);
+                rc == 0 && val > 0
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -175,14 +280,29 @@ fn get_free_disk_gb(path: &str) -> f64 {
 pub fn get_system_health() -> SystemHealth {
     let reader = find_repo_and_bin("reader.exe");
     let agent = find_repo_and_bin("sheldon_agent.dll");
+    let agent32 = find_repo_and_bin("sheldon_agent32.dll");
     let analyzer = find_repo_and_bin("nanga_analyze.py");
+    let core_driver = query_service_state("Nanga_Core");
+    let minifilter = query_service_state("Nanga_Minifilter");
+    let (active_ssdt_hooks, expected_ssdt_hooks, driver_health_flags, wire_version) =
+        if core_driver == "RUNNING" {
+            read_live_driver_health()
+        } else {
+            (0, 0, 0, 0)
+        };
     SystemHealth {
         is_admin: is_elevated(),
         testsigning: check_testsigning(),
-        core_driver: query_service_state("Nanga_Core"),
-        minifilter: query_service_state("Nanga_Minifilter"),
+        core_driver,
+        minifilter,
+        active_ssdt_hooks,
+        expected_ssdt_hooks,
+        driver_health_flags,
+        wire_version,
+        ssns_configured: ssns_up_to_date(),
         reader_found: reader.is_some(),
         agent_found: agent.is_some(),
+        agent32_found: agent32.is_some(),
         analyzer_found: analyzer.is_some(),
         python_found: check_python(),
         reader_path: reader
@@ -306,11 +426,29 @@ pub fn start_drivers() -> Result<String, String> {
         thread::sleep(Duration::from_millis(300));
     }
 
+    // 2b. Auto-sync live ntdll.dll SSNs if missing or OS build changed so SSDT hooks always attach
+    if !ssns_up_to_date() {
+        run_manager_action("ConfigureSsns")
+            .map_err(|e| format!("Auto SSN sync failed: {}", e))?;
+        actions.push("synced live SSNs");
+    }
+
     // 3. Start Nanga_Core first, then Nanga_Minifilter
     start_single_service("Nanga_Core")?;
     thread::sleep(Duration::from_millis(400));
     start_single_service("Nanga_Minifilter")?;
     actions.push("started Nanga_Core & Nanga_Minifilter");
+
+    let (active_hooks, expected_hooks, _, ver) = read_live_driver_health();
+    if ver >= 3 && expected_hooks > 0 {
+        return Ok(format!(
+            "Drivers ready: {} (Wire v{}, SSDT hooks {}/{}).",
+            actions.join(" → "),
+            ver,
+            active_hooks,
+            expected_hooks
+        ));
+    }
 
     Ok(format!("Drivers ready: {}.", actions.join(" → ")))
 }
